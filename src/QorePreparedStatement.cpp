@@ -525,7 +525,7 @@ public:
             }
 
             if (t != NT_FLOAT) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting "
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting "
                     "from 0) expecting type \"float\"; all list elements must be of the same type to effect an array "
                     "bind", n.getTypeName(), li.index());
                 return -1;
@@ -610,7 +610,7 @@ public:
             }
 
             if (t != NT_DATE) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting from "
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from "
                     "0) expecting type \"date\"; all list elements must be of the same type to effect an array bind",
                     n.getTypeName(), li.index());
                 return -1;
@@ -686,7 +686,7 @@ public:
             }
 
             if (t != NT_BOOLEAN) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting from "
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from "
                     "0) expecting type \"boolean\"; all list elements must be of the same type to effect an array "
                     "bind", n.getTypeName(), li.index());
                 return -1;
@@ -862,7 +862,7 @@ public:
             }
 
             if (t != this->t) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting from "
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from "
                     "0) expecting type \"%s\"; all list elements must be of the same type to effect an array "
                     "bind", n.getTypeName(), ind, tname);
                 return -1;
@@ -1806,7 +1806,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
                 const BinaryNode* bin = value.get<const BinaryNode>();
                 // if too big, raise an exception (not likely to happen)
                 if (bin->size() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is " QLLD " bytes long, which is "
+                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
                         "too big to bind as a long binary value, maximum size is %d bytes", bin->size(), 0x7fffffff);
                     return;
                 }
@@ -1826,7 +1826,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
                     return;
                 // if too big, raise an exception (not likely to happen)
                 if (str->strlen() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is " QLLD " bytes long, which is "
+                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
                         "too big to bind as a long binary value, maximum size is %d bytes", str->strlen(),
                         0x7fffffff);
                     return;
@@ -2427,19 +2427,19 @@ void QorePreparedStatement::parseQuery(const QoreListNode* args, ExceptionSink* 
                     continue;
                 }
                 if ((*p) != 'v') {
-                    xsink->raiseException("DBI-EXEC-PARSE-EXCEPTION", "invalid value specification (expecting '%v' "
+                    xsink->raiseException("DBI-EXEC-PARSE-EXCEPTION", "invalid value specification (expecting '%%v' "
                         "or '%%d', got %%%c)", *p);
                     break;
                 }
                 ++p;
                 if (isalpha(*p)) {
-                    xsink->raiseException("DBI-EXEC-PARSE-EXCEPTION", "invalid value specification (expecting '%v' "
+                    xsink->raiseException("DBI-EXEC-PARSE-EXCEPTION", "invalid value specification (expecting '%%v' "
                         "or '%%d', got %%v%c*)", *p);
                     break;
                 }
 
                 // replace value marker with generated name
-                tmp.sprintf(":qdodvrs___%d", node_list.size());
+                tmp.sprintf(":qdodvrs___%zu", node_list.size());
                 str->replace(offset, 2, tmp.c_str());
                 p = str->c_str() + offset + tmp.strlen();
                 tmp.clear();

@@ -533,7 +533,8 @@ public:
         }
 
         QoreString dstr;
-        dstr.sprintf("%04d%02d%02d%02d%02d%06d", info.year, info.month, info.day, info.hour, info.minute, info.second, info.us);
+        dstr.sprintf("%04d%02d%02d%02d%02d%02d%06d", info.year, info.month, info.day, info.hour, info.minute,
+            info.second, info.us);
 
         //printd(5, "QoreOracleConnection::dateTimeConstruct() d: %s (%s)\n", dstr.getBuffer(), ORA_BACKUP_DATE_FMT);
 
