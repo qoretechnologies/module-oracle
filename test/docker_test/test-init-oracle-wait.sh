@@ -58,12 +58,14 @@ probe() {
     return 1
 }
 # scenario <name> <expected status> <expected attempts> <max tries> <steps...>
+# (listener_tries, if set, is the maximum number of tries for the listener)
+listener_tries=
 scenario() {
     local name=$1 expected=$2 attempts=$3 tries=$4
     shift 4
     script=$(printf '%s\n' "$@")
     echo 0 > "$work/n"
-    oracle_wait_for_db probe "$tries" 0 > "$work/out" 2>&1
+    oracle_wait_for_db probe "$tries" 0 $listener_tries > "$work/out" 2>&1
     local rc=$?
     local n
     n=$(cat "$work/n")
@@ -89,6 +91,14 @@ scenario "a listener gone once at the deadline" 2 3 2 ORA-12514 ORA-12514 ORA-12
 scenario "a listener gone twice at the deadline" 1 3 2 ORA-12514 ORA-12541 ORA-12541
 scenario "an error that is not a start-up error" 3 2 60 ORA-12541 ORA-28000
 scenario "an attempt without an Oracle error" 3 1 60 "x"
+# the listener's own bound (qore#6923): a service container that exited before its listener answered is not waited
+# for until the deadline of the whole start; a listener that answers within its bound is waited for as before
+listener_tries=2
+scenario "the listener does not answer within its bound" 4 3 60 ORA-12541
+scenario "a listener that answers at its bound" 0 4 60 ORA-12541 ORA-12541 ORA-12514 OK
+scenario "a listener that answered, then the database never opens" 2 4 3 ORA-12514 ORA-01109 ORA-01109 ORA-01109
+scenario "the container exits after the listener answered within its bound" 1 4 60 ORA-12541 ORA-12514 ORA-12541 ORA-12541
+listener_tries=
 
 # only the codes of a failed attempt are reported: the rest of its output can hold the connection string
 fake_secret=FAKE-SENTINEL-NOT-A-CREDENTIAL

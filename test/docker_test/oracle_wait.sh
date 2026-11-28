@@ -24,7 +24,7 @@ oracle_error_codes() {
     fi
 }
 
-# oracle_wait_for_db <probe> <max tries> <seconds between tries>
+# oracle_wait_for_db <probe> <max tries> <seconds between tries> [<max tries for the listener>]
 #
 # Calls <probe> (a command or function that prints the output of a connection attempt and returns its exit status)
 # until it succeeds, and returns:
@@ -32,9 +32,11 @@ oracle_error_codes() {
 # - 1: the listener of the service answered and is gone: the service container has exited
 # - 2: the probe did not succeed within <max tries> further attempts
 # - 3: the probe failed with an error that the service does not report while it starts
+# - 4: the listener of the service did not answer within <max tries for the listener> further attempts (by default
+#   <max tries>): the service container did not start, or exited before its listener answered
 # The last output of the probe is in ORACLE_WAIT_OUT.  Requires bash (SECONDS).
 oracle_wait_for_db() {
-    local probe=$1 max_tries=$2 sleep_secs=$3
+    local probe=$1 max_tries=$2 sleep_secs=$3 listener_max_tries=${4:-$2}
     local waited=0 status err
     # the error of the previous attempt
     local last_err=
@@ -113,6 +115,18 @@ oracle_wait_for_db() {
                 echo "The output of the service container is in this job's log (CI_DEBUG_SERVICES)."
             fi
             return 2
+        fi
+        # the image starts its listener before anything else (and before the database, whose start is what takes
+        # time), so a listener that has not answered within its own bound will not answer: the service container did
+        # not start, or exited before the listener started (as a container that is OOM-killed seconds after it
+        # starts), and job pods never restart it.  Without this bound such a container is waited for until the
+        # deadline of the whole start (qore#6923: a container that exited 7 s after it started was waited for 600 s)
+        if [ -z "$listener_seen" ] && [ $waited -eq $listener_max_tries ]; then
+            echo && echo "ERROR: the listener of the Oracle service did not answer within ${SECONDS} seconds: the service container did not start, or exited before its listener started."
+            if [ -n "$in_ci" ]; then
+                echo "The output of the service container is in this job's log (CI_DEBUG_SERVICES)."
+            fi
+            return 4
         fi
 
         printf "."
