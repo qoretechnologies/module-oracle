@@ -52,6 +52,15 @@ variables:
     # NOTE: "set +e" above means that a failure here would otherwise be ignored; the exit status must
     # be checked explicitly, otherwise the test suite runs against a DB that never came up and the
     # real cause is buried under misleading test failures
+    # the start-up gate's own checks run first (they need no DB): a change of oracle_wait.sh that makes the gate wait
+    # out its deadline for a service container that has exited, or wait out an error that is not a start-up error,
+    # fails the job here instead of showing only when a service container exits (qore#6923)
+    - |
+        if ! bash test/docker_test/test-init-oracle-wait.sh; then
+          echo "ERROR: the checks of the Oracle start-up gate failed" >&2
+          test/docker_test/github_status.sh failure
+          exit 1
+        fi
     - |
         if ! test/docker_test/init_oracle.sh; then
           echo "ERROR: the Oracle DB is not available; aborting the build without running any tests" >&2
