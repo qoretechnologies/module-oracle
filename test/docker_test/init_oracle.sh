@@ -38,7 +38,10 @@ if [ -n "$DOCKER_ORACLE" ]; then
         qore -ne "Datasource d(\"${QORE_DB_CONNSTR_ORACLE_SYS}\"); auto x=d.getServerVersion();"
     }
     echo "Waiting for Oracle DB to start."
-    if ! oracle_wait_for_db probe_sys 60 10; then
+    # 60 attempts 10 s apart for the database to open; its listener, which the image starts first, must answer within
+    # 12 attempts (it answers within a few seconds of the start of the job's script: the service container starts
+    # with the job's pod)
+    if ! oracle_wait_for_db probe_sys 60 10 12; then
         echo "aborting the build; last error from the DB connection attempt:"
         oracle_error_codes "$ORACLE_WAIT_OUT" "(no error code in the output)"
         exit 1
