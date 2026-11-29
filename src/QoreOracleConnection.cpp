@@ -225,6 +225,23 @@ struct AliasFileState {
     }
 };
 
+//! returns the modification time of a file in nanoseconds: struct stat has st_mtim on Linux (POSIX.1-2008) and
+//! st_mtimespec on macOS, and only st_mtime elsewhere; the overload that the type has is chosen at compile time
+template <typename S>
+static auto stat_mtime_ns(const S& sb, int) -> decltype(sb.st_mtim.tv_nsec, 0LL) {
+    return (long long)sb.st_mtim.tv_sec * 1000000000LL + sb.st_mtim.tv_nsec;
+}
+
+template <typename S>
+static auto stat_mtime_ns(const S& sb, long) -> decltype(sb.st_mtimespec.tv_nsec, 0LL) {
+    return (long long)sb.st_mtimespec.tv_sec * 1000000000LL + sb.st_mtimespec.tv_nsec;
+}
+
+template <typename S>
+static long long stat_mtime_ns(const S& sb, ...) {
+    return (long long)sb.st_mtime * 1000000000LL;
+}
+
 static AliasFileState alias_file_state(const std::string& path) {
     AliasFileState st;
     st.path = path;
@@ -234,7 +251,7 @@ static AliasFileState alias_file_state(const std::string& path) {
         st.dev = sb.st_dev;
         st.ino = sb.st_ino;
         st.size = sb.st_size;
-        st.mtime_ns = (long long)sb.st_mtim.tv_sec * 1000000000LL + sb.st_mtim.tv_nsec;
+        st.mtime_ns = stat_mtime_ns(sb, 0);
     }
     return st;
 }
