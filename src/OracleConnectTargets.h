@@ -566,10 +566,13 @@ static inline void config_files(const char* name, const char* user_name, std::ve
 
 //! finds the definitions of an alias in a tnsnames.ora file and the files that it includes (IFILE)
 static inline bool find_alias(const std::string& path, const std::string& alias, std::vector<std::string>& defs,
-        int depth, std::string& err) {
+        int depth, std::string& err, std::vector<std::string>* read_files = nullptr) {
     if (depth > 8) {
         err = "IFILE nesting is too deep in '" + path + "'";
         return false;
+    }
+    if (read_files) {
+        read_files->push_back(path);
     }
     std::vector<FileEntry> entries;
     if (!read_ora_file(path, entries)) {
@@ -586,7 +589,7 @@ static inline bool find_alias(const std::string& path, const std::string& alias,
                 size_t s = path.rfind('/');
                 inc = path.substr(0, s + 1) + inc;
             }
-            if (!find_alias(inc, alias, defs, depth + 1, err)) {
+            if (!find_alias(inc, alias, defs, depth + 1, err, read_files)) {
                 return false;
             }
             continue;
@@ -601,11 +604,17 @@ static inline bool find_alias(const std::string& path, const std::string& alias,
 }
 
 //! resolves a TNS alias as the Oracle client would, or refuses it; returns false with err set if it cannot
-static inline bool resolve_alias(const std::string& alias, Param& root, std::string& err) {
+/** @param read_files if not null, the files read are appended to it (also those that a tnsnames.ora includes)
+*/
+static inline bool resolve_alias(const std::string& alias, Param& root, std::string& err,
+        std::vector<std::string>* read_files = nullptr) {
     // the naming methods and the default domain, from every sqlnet.ora that the client may read
     std::vector<std::string> sqlnet;
     config_files("sqlnet.ora", ".sqlnet.ora", sqlnet);
     for (const std::string& f : sqlnet) {
+        if (read_files) {
+            read_files->push_back(f);
+        }
         std::vector<FileEntry> entries;
         if (!read_ora_file(f, entries)) {
             err = "cannot read '" + f + "'";
@@ -636,7 +645,7 @@ static inline bool resolve_alias(const std::string& alias, Param& root, std::str
     std::vector<std::string> defs;
     std::string ualias = upper(alias);
     for (const std::string& f : tnsnames) {
-        if (!find_alias(f, ualias, defs, 0, err)) {
+        if (!find_alias(f, ualias, defs, 0, err, read_files)) {
             return false;
         }
     }
@@ -745,8 +754,10 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
             }
         }
         if (list.empty()) {
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "no checked address for the Oracle destination %s:%d",
-                targets[i].host.c_str(), targets[i].port);
+            // the message does not name the destination: its host is one of the connection's values, which
+            // exceptions do not show (qore#7031)
+            xsink->raiseException("NETWORK-ACCESS-DENIED", "no checked address for destination %d of the Oracle "
+                "connection (port %d)", (int)i + 1, targets[i].port);
             return -1;
         }
         addresses.push_back(std::move(list));

@@ -28,7 +28,8 @@
 #ifndef _QORE_ORACLE_REDACT_H
 #define _QORE_ORACLE_REDACT_H
 
-//! masks the connection values of a datasource (user name, password, database) in Oracle client and server messages
+//! masks the connection values of a datasource (user name, password, database, host) in Oracle client and server
+//! messages
 /** Messages of the Oracle client and server can name the connection's values: a database or service name (for
     example "ORA-12514: ... Service xxx is not registered ...", "ORA-12154: Cannot find alias xxx ..."), or the user
     name as the schema of an object (for example "ORA-00942: table or view "XXX"."T" does not exist").  Every
@@ -49,6 +50,14 @@
       Easy Connect string or a connect descriptor) or in the definition of the TNS alias that it names (given by the
       caller); the parts of a proxy user name (\c "user[client]") and the name in a quoted user name are matched as
       well;
+    - the host is masked (the datasource's host, the host of an Easy Connect string, the HOST values of a connect
+      descriptor and of the definition of the TNS alias), and so is <tt>host:port</tt>, but not a port on its own,
+      as port numbers are template text (for example \c 1521; qore#7031);
+    - the names that the templates of the server's messages give are masked whatever their values: the service
+      (<tt>Service xxx is not registered</tt>), the SID (<tt>SID xxx is not registered</tt>) and the host
+      (<tt>at host xxx port</tt>), so that they are masked also where the module cannot know them, for example the
+      definition of a TNS alias that the client resolves from a naming method that the module does not read
+      (qore#7031);
     - message codes (for example \c ORA-00942: two to five letters, \c - and five digits) are kept whole, so that no
       value masks a part of them, unless a value occurs in it across its \c - or past its end (for example the
       password \c Abc-12345 or the service name \c ERP-20240, which are masked).
@@ -60,6 +69,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -225,6 +235,19 @@ static inline void add_ezconnect_values(secret_list_t& secrets, const std::strin
         start = rb == std::string::npos ? s.size() : rb + 1;
     }
     size_t slash = s.find('/', start);
+    // the host and host:port (qore#7031): a bare port is not masked, as port numbers are template text (ex: 1521)
+    {
+        std::string hostport = s.substr(0, slash);
+        size_t colon = hostport.find(':', start);
+        std::string host = hostport.substr(0, colon);
+        if (host.size() > 1 && host.front() == '[' && host.back() == ']') {
+            add_secret(secrets, host.substr(1, host.size() - 2), false);
+        }
+        add_secret(secrets, host, false);
+        if (colon != std::string::npos) {
+            add_secret(secrets, hostport, false);
+        }
+    }
     if (slash == std::string::npos) {
         return;
     }
@@ -245,9 +268,12 @@ static inline void add_ezconnect_values(secret_list_t& secrets, const std::strin
     be null
     @param db_names if given, other database names to mask (ex: the service name in the definition of the TNS alias
     that \a db names)
+    @param host the host name of the datasource, may be null; it is masked, and so is <tt>host:port</tt> if \a port
+    is given, but not the port alone, as port numbers are template text (ex: \c 1521; qore#7031)
+    @param port the port of the datasource, or 0
 */
 static inline secret_list_t get_secrets(const char* user, const char* pass, const char* db,
-        const std::vector<std::string>* db_names = nullptr) {
+        const std::vector<std::string>* db_names = nullptr, const char* host = nullptr, int port = 0) {
     secret_list_t secrets;
     // a password that may be template text is not masked, as the mask would show it
     if (pass && password_maskable(pass)) {
@@ -276,6 +302,7 @@ static inline secret_list_t get_secrets(const char* user, const char* pass, cons
             add_descriptor_values(secrets, d, "SERVICE_NAME");
             add_descriptor_values(secrets, d, "SID");
             add_descriptor_values(secrets, d, "INSTANCE_NAME");
+            add_descriptor_values(secrets, d, "HOST");
         } else if (d.find('/') != std::string::npos) {
             add_ezconnect_values(secrets, d);
         }
@@ -283,6 +310,16 @@ static inline secret_list_t get_secrets(const char* user, const char* pass, cons
     if (db_names) {
         for (const std::string& n : *db_names) {
             add_secret(secrets, n, false);
+        }
+    }
+    if (host && *host) {
+        std::string h = host;
+        add_secret(secrets, h, false);
+        if (h.size() > 1 && h.front() == '[' && h.back() == ']') {
+            add_secret(secrets, h.substr(1, h.size() - 2), false);
+        }
+        if (port) {
+            add_secret(secrets, h + ":" + std::to_string(port), false);
         }
     }
     // longer values first (redact() does not depend on the order; this keeps the list stable for callers)
@@ -362,22 +399,64 @@ static inline bool value_overlaps_code(const std::string& text, size_t pos, size
     return false;
 }
 
+//! the templates of the server's messages that name a service, SID or host of the connect descriptor: the name
+//! between \c before and \c after is masked whatever its value (qore#7031)
+struct NameTemplate {
+    const char* before;
+    const char* after;
+};
+
+static const NameTemplate name_templates[] = {
+    // ORA-12514: ... Service <name> is not registered with the listener at host <host> port <port>. ...
+    {"Service ", " is not registered"},
+    // ORA-12505: ... SID <name> is not registered with the listener at host <host> port <port>. ...
+    {"SID ", " is not registered"},
+    // ORA-12541: ... No listener at host <host> port <port>. ...; ORA-12514/ORA-12505: ... listener at host <host>
+    {"at host ", " port "},
+};
+
+//! marks the names that the templates of the server's messages give (see name_templates), so that a name is masked
+//! also where it is not one of the connection's values, ex: the service of a TNS alias that the client resolved
+//! from a naming method that the module cannot read (qore#7031)
+static inline bool mark_template_names(const std::string& text, std::vector<bool>& masked) {
+    bool any = false;
+    for (const NameTemplate& t : name_templates) {
+        size_t blen = strlen(t.before);
+        size_t pos = 0;
+        while ((pos = text.find(t.before, pos)) != std::string::npos) {
+            size_t start = pos + blen;
+            size_t end = text.find(' ', start);
+            if (end == std::string::npos || end == start || text.compare(end, strlen(t.after), t.after)) {
+                pos = start;
+                continue;
+            }
+            std::fill(masked.begin() + start, masked.begin() + end, true);
+            any = true;
+            pos = end;
+        }
+    }
+    return any;
+}
+
 //! replaces every occurrence of the values in \a text with MASK
 /** Every occurrence of every value is found first, and each run of text covered by one or more occurrences
     (including values that overlap or follow each other, ex: "foo-bar" and "bar-baz" in "foo-bar-baz") is
     replaced with one MASK, so that no part of a value remains.
 
+    The names that the templates of the server's messages give (a service, a SID, a host; see name_templates) are
+    masked as well, whatever their values (qore#7031).
+
     @param text the text to redact
     @param secrets the values to mask, from get_secrets()
 */
 static inline void redact(std::string& text, const secret_list_t& secrets) {
-    if (secrets.empty() || text.empty()) {
+    if (text.empty()) {
         return;
     }
     std::vector<bool> masked(text.size(), false);
-    bool any = false;
+    bool any = mark_template_names(text, masked);
     size_t pos = 0;
-    while (pos < text.size()) {
+    while (!secrets.empty() && pos < text.size()) {
         // a message code is kept whole, so that no value masks a part of it, unless a value occurs in it across its
         // '-' or past its end (then it is the value, ex: the password "Abc-12345" or the service "ERP-20240")
         size_t code_len = message_code_len(text, pos);

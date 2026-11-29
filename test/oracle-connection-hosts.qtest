@@ -1,0 +1,90 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  oracle-connection-hosts.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    The host of a connection is masked in the messages of the Oracle client (qore#7031): a connection to a port with
+    no listener fails with ORA-12541, whose message names the host, for a host and port set in the datasource, an
+    Easy Connect string and a TNS alias from tnsnames.ora (TNS_ADMIN).  Needs the Oracle client, but no server.
+*/
+
+%modern
+%no-child-restrictions
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires FsUtil
+
+%exec-class OracleConnectionHostsTest
+
+class OracleConnectionHostsTest inherits QUnit::Test {
+    private {
+        #! a port of 127.0.0.1 with no listener
+        int port;
+    }
+
+    constructor() : QUnit::Test("oracle connection hosts", "1.0", \ARGV) {
+        addTestCase("the host is masked in the client's messages", \hostTest());
+        set_return_value(main());
+    }
+
+    hostTest() {
+        try {
+            load_module("oracle");
+        } catch (hash<ExceptionInfo> ex) {
+            testSkip(sprintf("the oracle module cannot be loaded: %s: %s", ex.err, ex.desc));
+        }
+        # a port that is free once the socket is closed
+        Socket s();
+        s.bind("127.0.0.1:0");
+        port = s.getSocketInfo().port;
+        s.close();
+
+        TmpDir tmp("oracle-hosts-");
+        File f();
+        f.open2(tmp.path + DirSep + "tnsnames.ora", O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(sprintf("QTESTHOSTALIAS = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=%d))"
+            "(CONNECT_DATA=(SERVICE_NAME=svc7031x)))\n", port));
+        f.close();
+        *string old_tns_admin = ENV.TNS_ADMIN;
+        setenv("TNS_ADMIN", tmp.path);
+        on_exit {
+            if (exists old_tns_admin) {
+                setenv("TNS_ADMIN", old_tns_admin);
+            } else {
+                unsetenv("TNS_ADMIN");
+            }
+        }
+
+        # the host and port set in the datasource, an Easy Connect string, a TNS alias (twice: the second open uses
+        # the cached resolution of the alias)
+        hash<auto> cases = {
+            "datasource host": sprintf("oracle:scott/tiger7031x@xe7031%%127.0.0.1:%d", port),
+            "Easy Connect": {"type": "oracle", "user": "scott", "pass": "tiger7031x",
+                "db": sprintf("127.0.0.1:%d/xe7031", port)},
+            "TNS alias": "oracle:scott/tiger7031x@QTESTHOSTALIAS",
+            "TNS alias again": "oracle:scott/tiger7031x@QTESTHOSTALIAS",
+        };
+        foreach hash<auto> i in (cases.pairIterator()) {
+            string desc = connectError(i.value);
+            assertRegex("ORA-12541", desc, i.key + ": the connection fails without a listener: " + desc);
+            assertFalse(desc =~ /127\.0\.0\.1/, i.key + ": the host is masked: " + desc);
+            assertFalse(desc =~ /tiger7031x|xe7031|svc7031x|QTESTHOSTALIAS/i, i.key + ": no connection value: "
+                + desc);
+            # a port on its own is not masked
+            assertRegex("port " + port, desc, i.key + ": the port is kept: " + desc);
+        }
+    }
+
+    #! returns the description of the exception of the open of the datasource
+    private string connectError(auto connstr) {
+        try {
+            Datasource ds(connstr);
+            ds.open();
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.desc;
+        }
+        throw "TEST-ERROR", "the connection was opened";
+    }
+}

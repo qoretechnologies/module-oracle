@@ -27,7 +27,9 @@
 
 #include "ocilib_internal.h"
 
+#include <map>
 #include <memory>
+#include <mutex>
 
 // ensure that numeric values are returned with no thousands separator and a dot decimal separator
 // despite the locale because we currently retrieve number values as strings
@@ -192,9 +194,10 @@ int QoreOracleConnection::applyThreadSessionInfo(ExceptionSink* xsink) {
     return 0;
 }
 
-//! adds the values of the service, SID and instance name parameters in a connect descriptor
+//! adds the values of the service, SID, instance name and host parameters in a connect descriptor
 static void add_descriptor_names(const qore_oracle_targets::Param& p, std::vector<std::string>& names) {
-    if (!p.has_children && (p.name == "SERVICE_NAME" || p.name == "SID" || p.name == "INSTANCE_NAME")) {
+    if (!p.has_children && (p.name == "SERVICE_NAME" || p.name == "SID" || p.name == "INSTANCE_NAME"
+            || p.name == "HOST")) {
         std::string v = qore_oracle_targets::trim(p.value);
         if (v.size() > 1 && v.front() == '"' && v.back() == '"') {
             v = v.substr(1, v.size() - 2);
@@ -206,23 +209,140 @@ static void add_descriptor_names(const qore_oracle_targets::Param& p, std::vecto
     }
 }
 
+namespace {
+//! the state of a file that the resolution of a TNS alias depends on
+struct AliasFileState {
+    std::string path;
+    bool exists = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    long long mtime_ns = 0;
+
+    bool operator==(const AliasFileState& o) const {
+        return path == o.path && exists == o.exists && dev == o.dev && ino == o.ino && size == o.size
+            && mtime_ns == o.mtime_ns;
+    }
+};
+
+static AliasFileState alias_file_state(const std::string& path) {
+    AliasFileState st;
+    st.path = path;
+    struct stat sb;
+    if (!stat(path.c_str(), &sb)) {
+        st.exists = true;
+        st.dev = sb.st_dev;
+        st.ino = sb.st_ino;
+        st.size = sb.st_size;
+        st.mtime_ns = (long long)sb.st_mtim.tv_sec * 1000000000LL + sb.st_mtim.tv_nsec;
+    }
+    return st;
+}
+
+//! the configuration files that the Oracle client may read for an alias, with their states
+static std::vector<AliasFileState> alias_config_states() {
+    std::vector<std::string> files;
+    qore_oracle_targets::config_files("sqlnet.ora", ".sqlnet.ora", files);
+    qore_oracle_targets::config_files("tnsnames.ora", ".tnsnames.ora", files);
+    std::vector<AliasFileState> rv;
+    rv.reserve(files.size());
+    for (const std::string& f : files) {
+        rv.push_back(alias_file_state(f));
+    }
+    return rv;
+}
+
+//! a resolution of a TNS alias for the masking of the names of its definition
+struct AliasResolution {
+    //! the configuration files found and the files read (also those included), with their states
+    std::vector<AliasFileState> config;
+    std::vector<AliasFileState> read;
+    bool ok = false;
+    std::vector<std::string> names;
+};
+
+static std::mutex alias_cache_lock;
+//! the resolutions by alias (upper case) and environment; the TNS files are read again only when they change
+static std::map<std::string, AliasResolution> alias_cache;
+//! the most aliases cached; the cache is cleared when it is full
+static constexpr size_t ALIAS_CACHE_MAX = 64;
+
+//! returns the cache key of an alias: the alias and the environment that selects the files
+static std::string alias_cache_key(const std::string& alias) {
+    std::string key = qore_oracle_targets::upper(alias);
+    for (const char* var : {"TNS_ADMIN", "ORACLE_HOME", "HOME"}) {
+        key += '\0';
+        if (const char* v = getenv(var)) {
+            key += v;
+        }
+    }
+    return key;
+}
+
+static bool alias_states_current(const std::vector<AliasFileState>& states) {
+    for (const AliasFileState& s : states) {
+        if (!(alias_file_state(s.path) == s)) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+//! the names of the service, SID and instance of a TNS alias's definition, for the masking of its messages
+/** The TNS files are read only when the alias was not resolved before with the same files, or when one of them
+    changed (qore#7031): a connection opens without reading them otherwise.
+
+    @return true if the alias was resolved; false if it cannot be, in which case the names that the server gives in
+    its messages are masked by their templates only (see qore_oracle_redact::redact())
+*/
+static bool get_alias_names(const std::string& alias, std::vector<std::string>& names) {
+    std::string key = alias_cache_key(alias);
+    std::vector<AliasFileState> config = alias_config_states();
+    {
+        std::lock_guard<std::mutex> g(alias_cache_lock);
+        auto i = alias_cache.find(key);
+        if (i != alias_cache.end() && i->second.config == config && alias_states_current(i->second.read)) {
+            names = i->second.names;
+            return i->second.ok;
+        }
+    }
+    AliasResolution r;
+    r.config = config;
+    std::vector<std::string> read_files;
+    qore_oracle_targets::Param root;
+    std::string err;
+    r.ok = qore_oracle_targets::resolve_alias(alias, root, err, &read_files);
+    if (r.ok) {
+        add_descriptor_names(root, r.names);
+    }
+    for (const std::string& f : read_files) {
+        r.read.push_back(alias_file_state(f));
+    }
+    names = r.names;
+    bool ok = r.ok;
+    std::lock_guard<std::mutex> g(alias_cache_lock);
+    if (alias_cache.size() >= ALIAS_CACHE_MAX) {
+        alias_cache.clear();
+    }
+    alias_cache[key] = std::move(r);
+    return ok;
+}
+
 void QoreOracleConnection::initSecrets() {
-    // a TNS alias: the server can name the service, SID or instance of its definition (ex: ORA-12514), so these
-    // are masked as well, if the alias can be resolved as the Oracle client resolves it
+    // a TNS alias: the server can name the service, SID, instance or host of its definition (ex: ORA-12514), so
+    // these are masked as well, if the alias can be resolved as the Oracle client resolves it; otherwise the names
+    // that the server gives are masked by the templates of its messages (qore#7031)
     std::vector<std::string> names;
     const char* db = ds.getDBName();
     const char* host = ds.getHostName();
     if (db && (!host || !*host)) {
         std::string d = qore_oracle_targets::trim(db);
         if (!d.empty() && d[0] != '(' && d.find_first_of("/:[,") == std::string::npos) {
-            qore_oracle_targets::Param root;
-            std::string err;
-            if (qore_oracle_targets::resolve_alias(d, root, err)) {
-                add_descriptor_names(root, names);
-            }
+            get_alias_names(d, names);
         }
     }
-    secrets = qore_oracle_redact::get_secrets(ds.getUsername(), ds.getPassword(), db, &names);
+    secrets = qore_oracle_redact::get_secrets(ds.getUsername(), ds.getPassword(), db, &names, host, ds.getPort());
 }
 
 QoreOracleConnection::QoreOracleConnection(Datasource &n_ds, ExceptionSink *xsink)
