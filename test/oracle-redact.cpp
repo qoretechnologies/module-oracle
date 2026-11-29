@@ -33,7 +33,7 @@ int main() {
         "ORA-12514: Cannot connect to database. Service d_SECRET3 is not registered with the listener at host "
         "127.0.0.1 port 1521.",
         "ORA-12514: Cannot connect to database. Service **** is not registered with the listener at host "
-        "127.0.0.1 port 1521.", "unknown service");
+        "**** port 1521.", "unknown service");
     check("u_SECRET1", "p_SECRET2", "d_SECRET3",
         "ORA-12154: Cannot connect to database. Cannot find alias d_SECRET3 in /x/tnsnames.ora.",
         "ORA-12154: Cannot connect to database. Cannot find alias **** in /x/tnsnames.ora.", "unknown alias");
@@ -52,7 +52,8 @@ int main() {
 
     // a password that may be template text is not masked, as the mask would show it (qore#6991)
     check("scott", "Service", "orcl", "ORA-12514: Service svc is not registered",
-        "ORA-12514: Service svc is not registered", "password that is a template word");
+        "ORA-12514: Service **** is not registered", "password that is a template word (the service is masked by its "
+        "template)");
     check("scott", "1521", "orcl", "port 1521", "port 1521", "password that is a template number");
     check("scott", "connect_identifier", "orcl", "could not resolve the connect_identifier",
         "could not resolve the connect_identifier", "long password of letters and punctuation");
@@ -65,8 +66,8 @@ int main() {
         "ORA-00942: table or view does not exist", "password of a code number and a word");
     check("scott", "ORA-00942: table", "orcl", "ORA-00942: table or view does not exist",
         "ORA-00942: table or view does not exist", "password of a code and a word");
-    check("scott", "port 1521", "orcl", "at host h port 1521.", "at host h port 1521.",
-        "password of a word and a number");
+    check("scott", "port 1521", "orcl", "at host h port 1521.", "at host **** port 1521.",
+        "password of a word and a number (the host is masked by its template)");
     check("scott", "db/ora-12514", "orcl", "https://docs.oracle.com/error-help/db/ora-12514/",
         "https://docs.oracle.com/error-help/db/ora-12514/", "password of help URL text");
     check("scott", "PORT=1521", "orcl", "(PORT=1521)", "(PORT=1521)", "password of descriptor text");
@@ -111,8 +112,8 @@ int main() {
     check("scott", "pw", "erp-20240.example.com", "Service erp-20240.example.com is not registered",
         "Service **** is not registered", "a database starting like a code");
     check("scott", "00942: tab1", "orcl", "ORA-00942: tab1 x", "ORA-**** x", "a password running past a code");
-    check("scott", "pw", "dbhost:1521/svc", "dbhost:1521/svc dbhost 1521", "**** dbhost 1521",
-        "a host or port on its own is not masked");
+    check("scott", "pw", "dbhost:1521/svc", "dbhost:1521/svc dbhost 1521", "**** **** 1521",
+        "a host is masked, a port on its own is not (qore#7031)");
     {
         ++checks;
         std::vector<std::string> names = {"APP-12345"};
@@ -131,18 +132,19 @@ int main() {
     // database values: Easy Connect strings and connect descriptors
     check("scott", "pw", "dbhost:1521/svc.example.com",
         "Service svc.example.com is not registered at host dbhost port 1521; dbhost:1521/svc.example.com",
-        "Service **** is not registered at host dbhost port 1521; ****", "Easy Connect service");
-    check("scott", "pw", "//dbhost/svc:dedicated/inst1", "svc inst1 dbhost", "**** **** dbhost",
+        "Service **** is not registered at host **** port 1521; ****", "Easy Connect service");
+    check("scott", "pw", "//dbhost/svc:dedicated/inst1", "svc inst1 dbhost", "**** **** ****",
         "Easy Connect server type and instance");
-    check("scott", "pw", "[::1]:1521/svc?connect_timeout=5", "svc ::1", "**** ::1", "Easy Connect with IPv6 host");
-    check("scott", "pw", "tcps://dbhost:2484/svc", "Service svc on dbhost", "Service **** on dbhost",
+    check("scott", "pw", "[::1]:1521/svc?connect_timeout=5", "svc ::1 [::1]", "**** **** ****",
+        "Easy Connect with IPv6 host");
+    check("scott", "pw", "tcps://dbhost:2484/svc", "Service svc on dbhost", "Service **** on ****",
         "Easy Connect with the tcps protocol");
-    check("scott", "pw", "tcp://dbhost/svc/inst", "svc inst dbhost tcp", "**** **** dbhost tcp",
+    check("scott", "pw", "tcp://dbhost/svc/inst", "svc inst dbhost tcp", "**** **** **** tcp",
         "Easy Connect with the tcp protocol and an instance");
     check("scott", "pw",
         "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(service_name = SvcA )(SID=sid1)"
         "(INSTANCE_NAME=\"inst2\")))",
-        "Service svca and sid1 and inst2 on h", "Service **** and **** and **** on h", "connect descriptor values");
+        "Service svca and sid1 and inst2 on h", "Service **** and **** and **** on ****", "connect descriptor values");
     check("scott", "pw", "(DESCRIPTION=(XSERVICE_NAME=n1)(CONNECT_DATA=(MYSID=n2)))", "n1 n2 descriptor",
         "n1 n2 descriptor", "only whole descriptor parameter names");
 
@@ -183,6 +185,52 @@ int main() {
     // non-ASCII letters are matched exactly
     check("\xc3\xa9t\xc3\xa9", "pw", "orcl", "\xc3\xa9t\xc3\xa9 \xc3\x89T\xc3\x89", "**** \xc3\x89T\xc3\x89",
         "non-ASCII letters");
+
+    // the datasource's host and port (qore#7031): the host and host:port are masked, a port on its own is not
+    {
+        auto check_host = [](const char* host, int port, const std::string& in, const std::string& expected,
+                const char* label) {
+            ++checks;
+            std::string text = in;
+            redact(text, get_secrets("scott", "pw", "orcl", nullptr, host, port));
+            if (text != expected) {
+                ++failures;
+                printf("FAILED: %s\n  input:    %s\n  expected: %s\n  actual:   %s\n", label, in.c_str(),
+                    expected.c_str(), text.c_str());
+            }
+        };
+        check_host("db1.internal", 1522, "ORA-12541: Cannot connect. No listener at host db1.internal port 1522.",
+            "ORA-12541: Cannot connect. No listener at host **** port 1522.", "connection refused");
+        check_host("db1.internal", 1522, "connect to db1.internal:1522 failed; DB1.INTERNAL; port 1522",
+            "connect to **** failed; ****; port 1522", "host:port and the host, not the port");
+        check_host("10.1.2.3", 0, "address 10.1.2.3 is not allowed; 10.1.2.30", "address **** is not allowed; "
+            "10.1.2.30", "an IP address as the host, not a longer address");
+        check_host("[fd00::5]", 1521, "fd00::5 [fd00::5]:1521", "**** ****", "an IPv6 host in brackets");
+        check_host(nullptr, 1521, "port 1521", "port 1521", "no host");
+    }
+
+    // the names that the templates of the server's messages give are masked whatever their values: the service of
+    // a TNS alias that the module could not resolve, a host of its definition (qore#7031)
+    {
+        ++checks;
+        std::string text = "ORA-12514: Cannot connect to database. Service other.svc is not registered with the "
+            "listener at host other-host port 1521. ORA-12505: Cannot connect to database. SID XE1 is not registered "
+            "with the listener at host 10.0.0.9 port 1521.";
+        redact(text, secret_list_t());
+        if (text != "ORA-12514: Cannot connect to database. Service **** is not registered with the listener at host "
+                "**** port 1521. ORA-12505: Cannot connect to database. SID **** is not registered with the listener "
+                "at host **** port 1521.") {
+            ++failures;
+            printf("FAILED: template names: %s\n", text.c_str());
+        }
+        ++checks;
+        text = "the Service desk is open; at host level ports 2";
+        redact(text, secret_list_t());
+        if (text != "the Service desk is open; at host level ports 2") {
+            ++failures;
+            printf("FAILED: text that does not match a template: %s\n", text.c_str());
+        }
+    }
 
     printf("%d checks, %d failed\n", checks, failures);
     if (!failures) {

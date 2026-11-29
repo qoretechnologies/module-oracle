@@ -35,11 +35,12 @@
 
     @section oracle_connection_values Connection Values in Error Messages
 
-    The driver's exceptions do not show the connection's user name, password or database name.  The driver's own
-    descriptions do not name them, and they are masked as \c **** in the messages of the Oracle client and server,
-    which can name them: for example, an unknown service or TNS alias (\c ORA-12514, \c ORA-12154), or the user as
-    the schema of an object (\c ORA-00942: <tt>table or view "****"."T" does not exist</tt>).  The \c ORA- code and the
-    rest of the message are kept, and a host or port on its own is not masked.
+    The driver's exceptions do not show the connection's user name, password, database name or host.  The driver's
+    own descriptions do not name them, and they are masked as \c **** in the messages of the Oracle client and
+    server, which can name them: for example, an unknown service or TNS alias (\c ORA-12514, \c ORA-12154), a host
+    without a listener (\c ORA-12541), or the user as the schema of an object (\c ORA-00942: <tt>table or view
+    "****"."T" does not exist</tt>).  The \c ORA- code and the rest of the message are kept; a port on its own is
+    not masked, as port numbers are template text (for example \c 1521), but <tt>host:port</tt> is masked whole.
 
     How the values are matched:
     - every value is matched only as a whole name: a value is not masked where it is a part of a longer name
@@ -58,6 +59,14 @@
       Easy Connect string or a connect descriptor), or in the definition of the TNS alias that it names (from the
       \c tnsnames.ora files that the Oracle client reads); the parts of a proxy user name (<tt>user[client]</tt>) and
       the name in a quoted user name are matched as well;
+    - the host is the datasource's host, the host of an Easy Connect string, and the \c HOST values of a connect
+      descriptor or of the definition of the TNS alias;
+    - the names that the server's messages give in their templates are masked whatever their values: the service
+      (<tt>Service xxx is not registered</tt>), the SID (<tt>SID xxx is not registered</tt>) and the host
+      (<tt>at host xxx port</tt>), so that they are masked also where the driver cannot know them, for example in
+      the definition of a TNS alias that the client resolves with a naming method that the driver does not read;
+    - the \c tnsnames.ora and \c sqlnet.ora files are read for the masking when a TNS alias connection is first
+      opened and again only when one of them changes;
     - values that overlap or follow each other directly in a message are masked together, as one \c ****;
     - message codes (for example \c ORA-00942) are kept whole, unless a connection value occurs in one across its
       \c - or past its end (for example a service named \c ERP-20240, which is masked).
