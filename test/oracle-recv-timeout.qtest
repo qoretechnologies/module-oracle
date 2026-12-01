@@ -215,6 +215,8 @@ class OracleRecvTimeoutTest inherits QUnit::Test {
         assertEq("DBI:ORACLE:OCI-ERROR", ex.err);
         assertRegex("ORA-12609", ex.desc);
         assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.next.err, "the lost transaction is reported");
+        assertTrue(ex.next.desc == "the receive timeout of the connection to the Oracle database server "
+            "ended a call while in a transaction; transaction has been lost", "the message describes the timeout");
         ds.rollback();
         assertFalse(ds.inTransaction());
 

@@ -178,8 +178,9 @@ IFILE = included.ora
         mkdir(same_home);
         writeFile(same_home + "/.tnsnames.ora", entry);
 
-        assertRefused(run(({"db": "qtest_missing"},), {"TNS_ADMIN": empty_dir, "HOME": empty_dir})[0],
-            "is not defined", "unknown alias");
+        hash<auto> missing = run(({"db": "qtest_missing"},), {"TNS_ADMIN": empty_dir, "HOME": empty_dir})[0];
+        assertRefused(missing, "is not defined", "unknown alias");
+        assertFalse(missing.desc =~ /qtest_missing/i, "the sandbox error omits the alias name");
         assertRefused(run(({"db": "qtest_a"},), {"TNS_ADMIN": ldap, "HOME": empty_dir})[0], "do not resolve",
             "LDAP first");
         assertRefused(run(({"db": "qtest_a"},), {"TNS_ADMIN": domain, "HOME": empty_dir})[0],
