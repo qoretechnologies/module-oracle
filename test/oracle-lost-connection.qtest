@@ -154,6 +154,9 @@ class OracleLostConnectionTest inherits QUnit::Test {
             ex = ex1;
         }
         assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, "the lost transaction is reported first");
+        assertTrue(ex.desc =~ /^connection to the Oracle database server lost while in a transaction/,
+            "the message identifies the lost transaction");
+        assertFalse(ex.desc.lwr().find(TestUser) >= 0, "the message omits the test account name");
         assertFalse(ds.inTransaction(), "the transaction ended with the connection");
 
         unlock(sys);
