@@ -363,6 +363,14 @@ public:
         qore_oracle_redact::redact(text, secrets);
     }
 
+    //! raises an exception whose description is masked with redact()
+    /** For the driver's own descriptions that can name a connection value: the name of a named type that the caller
+        gives (as in bindOracleObject()) or that the server describes can be qualified with its schema, which is the
+        connection's user for the user's own types (qore#7031)
+    */
+    DLLLOCAL void raiseMaskedException(ExceptionSink* xsink, const char* err, const char* fmt, ...) const
+        QORE_PRINTF_FORMAT(4, 5);
+
     DLLLOCAL void clearWarnings() {
         ub4 ix = 1;
         sb4 errcode = 0;

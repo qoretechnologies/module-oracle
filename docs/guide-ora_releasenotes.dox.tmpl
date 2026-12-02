@@ -10,7 +10,8 @@
       database and host values (including the service, SID, instance and host names of an Easy Connect string, a
       connect descriptor or the definition of a TNS alias, and <tt>host:port</tt>, but not a port on its own) are
       masked as \c **** in the messages of the Oracle client and server, which can
-      name them (for example an unknown service or TNS alias, or the user as the schema of an object); the \c ORA-
+      name them (for example an unknown service or TNS alias, or the user as the schema of an object), and in the
+      driver's own errors for named types, which can name the user as a type's schema; the \c ORA-
       code and the rest of the message are kept.  The password is masked only if it is unlikely to be text of a
       message template (at least 8 characters, with letters and digits in one run, and not shaped like a message
       code), as masking template text would show the password.

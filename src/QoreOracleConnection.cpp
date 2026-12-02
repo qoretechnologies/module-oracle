@@ -855,6 +855,23 @@ void QoreOracleConnection::clearStatements(QorePreparedStatement* stmt, Exceptio
     }
 }
 
+void QoreOracleConnection::raiseMaskedException(ExceptionSink* xsink, const char* err, const char* fmt, ...) const {
+    QoreString formatted;
+    // QoreString::vsprintf() returns non-zero when it has made room for the text, which is then formatted again
+    while (true) {
+        va_list args;
+        va_start(args, fmt);
+        int rc = formatted.vsprintf(fmt, args);
+        va_end(args);
+        if (!rc) {
+            break;
+        }
+    }
+    std::string desc(formatted.c_str(), formatted.size());
+    redact(desc);
+    xsink->raiseException(err, new QoreStringNode(desc.c_str(), desc.size(), QCS_DEFAULT));
+}
+
 int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink) {
     // add ORA-xxxxx code to exception in arg hash in the "alterr" key
     // the description does not name the connection's values (user name, password, database), and they are masked in

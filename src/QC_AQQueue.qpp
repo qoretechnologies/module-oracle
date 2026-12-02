@@ -962,8 +962,11 @@ int AQQueuePriv::connectUnlocked(ExceptionSink *xsink) {
    m_typeInfo = OCI_TypeInfoGet2(&m_conn->ocilib, m_conn->ocilib_cn, tn->getBuffer(), OCI_TIF_TYPE, xsink);
 
    if (!m_typeInfo) {
-      if (!*xsink)
-         xsink->raiseException("AQ-MESSAGE-ERROR", "Cannot get type info for '%s'", m_tname->getBuffer());
+      if (!*xsink) {
+         // the type name can be qualified with the schema of the connection's user
+         m_conn->raiseMaskedException(xsink, "AQ-MESSAGE-ERROR", "Cannot get type info for '%s'",
+            m_tname->getBuffer());
+      }
       destructorUnlocked(xsink);
       return -1;
    }
