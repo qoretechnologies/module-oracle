@@ -69,6 +69,8 @@ private:
 // reserves the thread ID that the Oracle client's notification thread uses when it must make a callback itself, as it
 // does when the module's callback thread cannot be started (see AQQueuePriv::notify()); the ID is reserved
 // while subscriptions are active
+/** Never destroyed (see AQExitGate).
+*/
 class AQCallbackThreadManager {
 protected:
    pthread_t ora_thread;
@@ -78,11 +80,6 @@ protected:
 
 public:
    DLLLOCAL AQCallbackThreadManager() : count(0), tid(0) {
-   }
-
-   DLLLOCAL ~AQCallbackThreadManager() {
-      assert(!tid);
-      assert(!count);
    }
 
    //! reserves the thread ID if it is not reserved and counts the user
@@ -140,13 +137,16 @@ public:
    }
 };
 
-AQCallbackThreadManager aqCallbackThreadManager;
+// never destroyed (see AQExitGate)
+static AQCallbackThreadManager& aqCallbackThreadManager = *new AQCallbackThreadManager;
 
 // periodically pings the connections of the registered subscriptions and restores lost subscriptions
 /** The watchdog thread serves the subscriptions of every caller, so no caller's sandbox governs it: each
     subscription is checked, restored and reported lost under the sandbox of the code that started it (see
     AQQueuePriv::checkSubscription()).  The lock is not held while a subscription is checked: a check blocks on the
     connection, and onSubscriptionLost() can start and stop subscriptions.
+
+    Never destroyed, as the watchdog thread can still wait on its condition while the process exits (see AQExitGate)
 */
 class AQSubscriptionManager {
 protected:
@@ -186,13 +186,6 @@ protected:
 
 public:
    DLLLOCAL AQSubscriptionManager() {
-   }
-
-   DLLLOCAL ~AQSubscriptionManager() {
-      //printd(5, "~AQSubscriptionManager size: %d; tid: %d\n", objects.size(), tid);
-      // std::set::size() is O(n) whereas set::empty() is O(1)
-      assert(objects.empty());
-      assert(!running);
    }
 
    DLLLOCAL int add(AQQueuePriv* o, ExceptionSink* xsink) {
@@ -253,6 +246,17 @@ public:
       }
    }
 
+   //! Makes the watchdog thread leave its loop without waiting for it, and starts no watchdog thread again; called
+   //! when the process exits (see AQExitGate)
+   /** The thread is not joined: it can be checking a subscription, which runs Qore code and blocks on the connection.
+   */
+   DLLLOCAL void closeForExit() {
+      AutoLocker al(l);
+      stopped = true;
+      quit = true;
+      c.signal();
+   }
+
    //! Stops the watchdog thread and waits for it to end; called when the module is deleted
    /** No watchdog thread is started afterwards (see add()); can be called more than once.
    */
@@ -284,7 +288,8 @@ public:
 #ifdef DEBUG
       dbg_thread = pthread_self();
 #endif
-      while (!quit) {
+      // no round is started once the process exits (see AQExitGate)
+      while (!quit && !q_libqore_exiting()) {
 #ifdef DEBUG
          // the rounds requested so far are served by this round
          unsigned round = dbg_requested;
@@ -417,7 +422,8 @@ private:
    }
 };
 
-AQSubscriptionManager aqSubscriptionManager;
+// never destroyed (see AQExitGate)
+static AQSubscriptionManager& aqSubscriptionManager = *new AQSubscriptionManager;
 
 // calls the AQQueue callbacks of every subscription, one at a time, on a thread of the module
 /** The Oracle client delivers a subscription's notification on its notification thread while that thread holds a
@@ -442,14 +448,10 @@ AQSubscriptionManager aqSubscriptionManager;
     that it never finds the thread-local data (\c save_thread_data(), \c thread_local variables) that the callback of
     another subscription left, even if both run code of the same Program.  The thread runs while callbacks are queued;
     a finished thread is joined when the next callback starts a new one and when the module is deleted.
-*/
-#ifdef DEBUG
-// set when the callback dispatcher is destroyed; a callback posted afterwards is a use of the destroyed dispatcher
-// (qoretechnologies/qore#8289, see test/aq-exit-notify.qtest); constant-initialized and trivially destructible, so it
-// is valid while static objects are destroyed
-static std::atomic<bool> aq_dbg_dispatcher_destroyed{false};
-#endif
 
+    Once the process exits, no callback is queued or made (see closeForExit()); the dispatcher is never destroyed, as
+    the Oracle client's notification thread and the dispatch thread can still use it then (see AQExitGate).
+*/
 class AQCallbackDispatcher {
 public:
    //! the callbacks that the thread makes
@@ -470,18 +472,10 @@ public:
       Queued,
       //! the callback could not be queued (then the caller must make it itself); no reference was taken
       Failed,
-      //! the dispatcher has been stopped, as the module is being deleted: the callback must not be made, and no
-      //! reference was taken
+      //! the dispatcher has been stopped, as the module is being deleted or the process exits: the callback must not
+      //! be made, and no reference was taken
       Stopped,
    };
-
-   DLLLOCAL ~AQCallbackDispatcher() {
-      assert(queue.empty());
-      assert(!running);
-#ifdef DEBUG
-      aq_dbg_dispatcher_destroyed.store(true);
-#endif
-   }
 
    //! Queues a callback for the given queue
    /** Takes a reference to the private data and, for Kind::AsyncMessage, a weak reference to the object, for the
@@ -495,7 +489,8 @@ public:
        AQQueuePriv::deliverAsyncMessage())
 
        @return PostResult::Queued if the callback was queued, PostResult::Failed if it could not be (then the caller
-       must make it itself), PostResult::Stopped if the module is being deleted (then the callback must not be made)
+       must make it itself), PostResult::Stopped if the module is being deleted or the process exits (then the
+       callback must not be made)
    */
    DLLLOCAL PostResult post(Kind kind, AQQueuePriv* priv, QoreObject* obj = nullptr, uint64_t subscription = 0) {
       // the stack size is read before the lock is taken: reading it takes a lock of the library, which fork() takes
@@ -511,11 +506,10 @@ public:
    */
    DLLLOCAL PostResult post(size_t stack_size, AQThreadJoiner& finished, Kind kind, AQQueuePriv* priv,
          QoreObject* obj, uint64_t subscription) {
-      // no callback may be posted once the dispatcher has been destroyed
-      assert(!aq_dbg_dispatcher_destroyed.load());
       AutoLocker al(l);
-      if (stopped) {
-         // the module is being deleted: the Qore objects must no longer be referenced or called
+      if (stopped || q_libqore_exiting()) {
+         // the module is being deleted, or the process exits: the Qore objects must no longer be referenced or called,
+         // and no thread is started
          return PostResult::Stopped;
       }
 #ifdef DEBUG
@@ -552,6 +546,26 @@ public:
       // lock is released; taking them takes no lock
       Callback::ref(kind, priv, obj);
       return PostResult::Queued;
+   }
+
+   //! Queues no callback, makes no queued callback and starts no thread from now on, without waiting for the thread;
+   //! called when the process exits (see AQExitGate)
+   /** The thread is not joined, as it can be making a callback; the queued callbacks and their references are left,
+       as releasing a reference can free Qore state while the process exits.
+   */
+   DLLLOCAL void closeForExit() {
+      AutoLocker al(l);
+      stopped = true;
+      exiting = true;
+   }
+
+   //! Returns true once the process exits (see closeForExit())
+   DLLLOCAL bool isClosedForExit() {
+      if (q_libqore_exiting()) {
+         return true;
+      }
+      AutoLocker al(l);
+      return exiting;
    }
 
    //! Waits for the queued callbacks to be made and joins the thread; called when the module is deleted
@@ -606,8 +620,11 @@ private:
    bool started = false;
    //! true while the thread is in its loop
    bool running = false;
-   //! true once the dispatcher has been stopped (when the module is deleted): no callback is queued again
+   //! true once the dispatcher has been stopped (when the module is deleted or the process exits): no callback is
+   //! queued again
    bool stopped = false;
+   //! true once the process exits (see closeForExit()): no queued callback is made
+   bool exiting = false;
 #ifdef DEBUG
    //! the number of threads started (see aq_dbg_stop_and_post())
    unsigned threads_started = 0;
@@ -619,7 +636,8 @@ private:
 
    DLLLOCAL void run() {
       AutoLocker al(l);
-      while (!queue.empty()) {
+      // once the process exits, the queued callbacks are not made (see closeForExit())
+      while (!queue.empty() && !exiting && !q_libqore_exiting()) {
          Callback cb = queue.front();
          queue.pop_front();
 #ifdef DEBUG
@@ -672,6 +690,12 @@ public:
       return test_callbacks;
    }
 
+   //! true once closeForExit() was called
+   DLLLOCAL bool dbgClosedForExit() {
+      AutoLocker al(l);
+      return exiting;
+   }
+
    //! Makes post() refuse every callback (as if it could not be queued) or accept them again
    /** Lets the tests take the paths where the caller of post() makes the callback itself: the Oracle client's
        notification thread (AQQueuePriv::notify()) and the watchdog (AQQueuePriv::checkSubscription()).
@@ -707,10 +731,11 @@ public:
 
 #ifdef DEBUG
 // delivers a notification of a subscription as the Oracle client's notification thread does while the process exits
-// (see dbg_aq_notify_at_exit()); defined before the callback dispatcher, so that it is destroyed after it
+// (see dbg_aq_notify_at_exit()); defined before the callback dispatcher and AQExitGate, so that it is destroyed after
+// them
 /** Its destructor runs when the static objects are destroyed at the end of the process, as libc's exit() destroys
     them in the reverse order of their construction; a notification that the Oracle client's notification thread
-    delivers then must not reach an object that has been destroyed (qoretechnologies/qore#8289).
+    delivers then must not reach an object that has been destroyed nor make a callback (qoretechnologies/qore#8289).
 */
 class AQDbgExitNotifier {
 public:
@@ -736,7 +761,8 @@ private:
 static AQDbgExitNotifier aqDbgExitNotifier;
 #endif
 
-AQCallbackDispatcher aqCallbackDispatcher;
+// never destroyed (see AQExitGate)
+static AQCallbackDispatcher& aqCallbackDispatcher = *new AQCallbackDispatcher;
 
 // the active subscriptions, by the token that the Oracle client passes to the notification callback (qore#7031)
 /** Its lock is held while a notification takes the queue's sandbox lock and the dispatcher's lock (see
@@ -745,10 +771,34 @@ AQCallbackDispatcher aqCallbackDispatcher;
     AQQueuePriv::isForkedChild()).  It is never destroyed, so that a notification that the Oracle client's notification
     thread delivers while static objects are destroyed never uses a destroyed lock or map: after the queues were freed,
     it finds no subscription.  A subscription that is still active then (for example, the process ended with exit()
-    while a queue still held it) keeps its entry, and its notification still reaches the dispatcher
-    (aqCallbackDispatcher), which is destroyed with the other static objects (qoretechnologies/qore#8289)
+    while a queue still held it) keeps its entry, and its notification reaches the dispatcher, which refuses it once the
+    process exits (see AQExitGate)
 */
 static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<AQQueuePriv>;
+
+// closes the AQ callback dispatcher and the subscription watchdog when the process exits without deleting the module
+/** A process that ends with exit() destroys the static objects of the module (libc's exit() runs the destructors that
+    were registered with __cxa_atexit() when the module was loaded, in the reverse order of their construction), but
+    neither the library's cleanup nor the module's delete function (aq_module_delete()) runs, so the subscriptions that
+    are still active stay registered.  The Oracle client's notification thread can deliver a notification of one of
+    them then, and the module's dispatch and watchdog threads can still run (qoretechnologies/qore#8289).
+
+    So the objects that these threads use (the subscription registry, the callback dispatcher, the subscription
+    watchdog and the callback thread manager) are never destroyed, and no callback may run Qore code while the process
+    exits: the dispatcher refuses every callback and makes no queued callback, and the watchdog starts no round, once
+    q_libqore_exiting() is true (set by %Qore's exit() before anything is destroyed) or once this object is destroyed,
+    for a process that ends otherwise.  Their threads are not joined, as they can be blocked in the Oracle client or in
+    Qore code.  When the module is deleted (aq_module_delete()), both have been stopped already.
+*/
+class AQExitGate {
+public:
+   DLLLOCAL ~AQExitGate() {
+      aqCallbackDispatcher.closeForExit();
+      aqSubscriptionManager.closeForExit();
+   }
+};
+
+static AQExitGate aqExitGate;
 
 // the last subscription identifier that was assigned; see AQQueuePriv::startSubscription()
 static std::atomic<uint64_t> aq_last_subscription{0};
@@ -1434,8 +1484,8 @@ void AQQueuePriv::checkSubscription() {
          notifySubscriptionLost();
          break;
       case AQCallbackDispatcher::PostResult::Stopped:
-         // not reached: the watchdog is stopped before the dispatcher when the module is deleted; the loss is not
-         // reported, and the weak reference taken for it is released as notifySubscriptionLost() would
+         // the process exits (the watchdog is stopped before the dispatcher when the module is deleted): the loss is
+         // not reported, and the weak reference taken for it is released as notifySubscriptionLost() would
          delete m_lost.exchange(nullptr);
          break;
    }
@@ -1507,12 +1557,18 @@ AQQueuePriv::NotifyResult AQQueuePriv::notify(uintptr_t token) {
             break;
          case AQCallbackDispatcher::PostResult::Stopped:
             // a late notification (for a subscription that outlived every Program) after the module's delete function
-            // stopped the dispatcher: the module's Qore state is being freed, so the notification is dropped
+            // stopped the dispatcher, or while the process exits (see AQExitGate): the module's Qore state is being
+            // freed, so the notification is dropped
             rv = NotifyResult::Stopped;
             break;
       }
    });
    if (priv) {
+      // no callback is made once the process exits (see AQExitGate); the references are left, as releasing them can
+      // free Qore state
+      if (aqCallbackDispatcher.isClosedForExit()) {
+         return NotifyResult::Stopped;
+      }
       // the callback thread ID is reserved while the callback is made, also if the subscription ends meanwhile (and
       // releases its own reservation); reserving it takes a lock of the library, so not under the registry's lock
       if (aqCallbackThreadManager.inc()) {
@@ -1910,6 +1966,8 @@ void AQDbgExitNotifier::deliver() {
       pthread_join(thread, nullptr);
       fprintf(stderr, "AQ-EXIT-NOTIFY: %s\n", a.result);
    }
+   // AQExitGate, which is destroyed before this object, has closed the dispatcher
+   fprintf(stderr, "AQ-EXIT-GATE: %s\n", aqCallbackDispatcher.dbgClosedForExit() ? "closed" : "open");
    fflush(stderr);
 }
 

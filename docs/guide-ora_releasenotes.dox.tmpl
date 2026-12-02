@@ -23,8 +23,11 @@
       @ref Qore::Oracle::AQQueue::stopSubscription() "AQQueue::stopSubscription()" stopped the subscription, the
       queue was deleted, or the watchdog restored the subscription on a new connection: the client passed a pointer
       to the queue's dequeue object to the notification callback; it now passes the subscription's identifier, and a
-      notification of a subscription that has ended is dropped
-      (<a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>)
+      notification of a subscription that has ended is dropped; the same applies to a notification delivered while a
+      process with an active subscription ends with \c exit(), which could use the driver's destroyed internal state
+      and start a callback during the exit
+      (<a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>,
+      <a href="https://github.com/qoretechnologies/qore/issues/8289">issue 8289</a>)
     - fixed a memory leak when binding a named type (an object or a collection) that cannot be found: the type
       description that could not be made was not freed
       (<a href="https://github.com/qoretechnologies/qore/issues/7026">issue 7026</a>)
