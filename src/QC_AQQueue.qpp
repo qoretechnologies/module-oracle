@@ -27,6 +27,9 @@
 #include "AQQueuePriv.h"
 
 #include <algorithm>
+#ifdef __GLIBCXX__
+#include <cxxabi.h>
+#endif
 #include <cstring>
 #include <list>
 #include <memory>
@@ -696,8 +699,11 @@ AQCallbackDispatcher aqCallbackDispatcher;
 /** Its lock is held while a notification takes the queue's sandbox lock and the dispatcher's lock (see
     AQQueuePriv::notify()); it is a fork handler lock of its own (see aq_register_fork_handlers()).  In a child process
     created with fork(), the entries of the parent's subscriptions stay until their objects are freed (see
-    AQQueuePriv::isForkedChild()).  It is never destroyed: the Oracle client's notification thread can still deliver a
-    notification while the process exits, and then finds no subscription instead of a destroyed lock
+    AQQueuePriv::isForkedChild()).  It is never destroyed, so that a notification that the Oracle client's notification
+    thread delivers while static objects are destroyed never uses a destroyed lock or map: after the queues were freed,
+    it finds no subscription.  A subscription that is still active then (the process ended with exit() while a queue
+    still held it) keeps its entry, and its notification still reaches the dispatcher (aqCallbackDispatcher), which
+    is destroyed with the other static objects
 */
 static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<AQQueuePriv>;
 
@@ -779,6 +785,11 @@ void aq_module_delete() {
 static ub4 aq_oci_notify(void* ctx, OCISubscription* subscrhp, void* payload, ub4 paylen, void* desc, ub4 mode) {
    try {
       AQQueuePriv::notify(reinterpret_cast<uintptr_t>(ctx));
+#ifdef __GLIBCXX__
+   } catch (abi::__forced_unwind&) {
+      // the cancellation of the thread must unwind its stack
+      throw;
+#endif
    } catch (...) {
       assert(false);
    }
