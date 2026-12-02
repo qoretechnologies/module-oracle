@@ -701,9 +701,9 @@ AQCallbackDispatcher aqCallbackDispatcher;
     created with fork(), the entries of the parent's subscriptions stay until their objects are freed (see
     AQQueuePriv::isForkedChild()).  It is never destroyed, so that a notification that the Oracle client's notification
     thread delivers while static objects are destroyed never uses a destroyed lock or map: after the queues were freed,
-    it finds no subscription.  A subscription that is still active then (the process ended with exit() while a queue
-    still held it) keeps its entry, and its notification still reaches the dispatcher (aqCallbackDispatcher), which
-    is destroyed with the other static objects
+    it finds no subscription.  A subscription that is still active then (for example, the process ended with exit()
+    while a queue still held it) keeps its entry, and its notification still reaches the dispatcher
+    (aqCallbackDispatcher), which is destroyed with the other static objects (qoretechnologies/qore#8289)
 */
 static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<AQQueuePriv>;
 
@@ -781,7 +781,8 @@ void aq_module_delete() {
 // the notification callback of every subscription, called on the Oracle client's notification thread, which holds a
 // lock of the client's notification listener: the notification is queued for the dispatch thread (see
 // AQCallbackDispatcher); the context is the subscription's token, never a pointer (see AQNotifyRegistry); no exception
-// may leave it into the Oracle client's C code: a notification that cannot be queued is dropped
+// except a thread cancellation (see below) may leave it into the Oracle client's C code: a notification that
+// cannot be queued is dropped
 static ub4 aq_oci_notify(void* ctx, OCISubscription* subscrhp, void* payload, ub4 paylen, void* desc, ub4 mode) {
    try {
       AQQueuePriv::notify(reinterpret_cast<uintptr_t>(ctx));
