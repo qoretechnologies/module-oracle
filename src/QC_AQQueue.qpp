@@ -64,7 +64,7 @@ private:
 };
 
 // reserves the thread ID that the Oracle client's notification thread uses when it must make a callback itself, as it
-// does when the module's callback thread cannot be started (see AQQueuePriv::postAsyncMessage()); the ID is reserved
+// does when the module's callback thread cannot be started (see AQQueuePriv::notify()); the ID is reserved
 // while subscriptions are active
 class AQCallbackThreadManager {
 protected:
@@ -480,7 +480,13 @@ public:
    DLLLOCAL PostResult post(Kind kind, AQQueuePriv* priv, QoreObject* obj = nullptr, uint64_t subscription = 0) {
       // the stack size is read before the lock is taken: reading it takes a lock of the library, which fork() takes
       // before the lock of the dispatcher (see aq_register_fork_handlers())
-      size_t stack_size = q_thread_get_stack_size();
+      return post(q_thread_get_stack_size(), kind, priv, obj, subscription);
+   }
+
+   //! Queues a callback for the given queue; for callers that read the stack size of a Qore thread before they took
+   //! a lock of a higher fork rank than the library's (see q_thread_get_stack_size() and AQQueuePriv::notify())
+   DLLLOCAL PostResult post(size_t stack_size, Kind kind, AQQueuePriv* priv, QoreObject* obj,
+         uint64_t subscription) {
       AQThreadJoiner finished;
       AutoLocker al(l);
       if (stopped) {
@@ -643,7 +649,7 @@ public:
 
    //! Makes post() refuse every callback (as if it could not be queued) or accept them again
    /** Lets the tests take the paths where the caller of post() makes the callback itself: the Oracle client's
-       notification thread (AQQueuePriv::postAsyncMessage()) and the watchdog (AQQueuePriv::checkSubscription()).
+       notification thread (AQQueuePriv::notify()) and the watchdog (AQQueuePriv::checkSubscription()).
    */
    DLLLOCAL void dbgSetFail(bool fail) {
       AutoLocker al(l);
@@ -676,6 +682,13 @@ public:
 
 AQCallbackDispatcher aqCallbackDispatcher;
 
+// the active subscriptions, by the token that the Oracle client passes to the notification callback (qore#7031)
+/** Its lock is held while a notification takes the queue's sandbox lock and the dispatcher's lock (see
+    AQQueuePriv::notify()); it is a fork handler lock of its own (see aq_register_fork_handlers()).  A child process
+    created with fork() never ends the parent's subscriptions (see AQQueuePriv::isForkedChild()), whose entries stay
+*/
+static AQNotifyRegistry<AQQueuePriv> aqNotifyRegistry;
+
 // the last subscription identifier that was assigned; see AQQueuePriv::startSubscription()
 static std::atomic<uint64_t> aq_last_subscription{0};
 
@@ -690,9 +703,12 @@ static std::atomic<pid_t> aq_notification_pid{0};
 static QoreForkHandlerRegistration* aq_callback_thread_fork_reg = nullptr;
 static QoreForkHandlerRegistration* aq_subscription_fork_reg = nullptr;
 static QoreForkHandlerRegistration* aq_callback_dispatcher_fork_reg = nullptr;
+static QoreForkHandlerRegistration* aq_notify_registry_fork_reg = nullptr;
 
 DLLLOCAL void aq_unregister_fork_handlers();
 void aq_unregister_fork_handlers() {
+   qore_unregister_fork_handler(aq_notify_registry_fork_reg);
+   aq_notify_registry_fork_reg = nullptr;
    qore_unregister_fork_handler(aq_callback_dispatcher_fork_reg);
    aq_callback_dispatcher_fork_reg = nullptr;
    qore_unregister_fork_handler(aq_subscription_fork_reg);
@@ -723,7 +739,13 @@ int aq_register_fork_handlers() {
    aq_callback_dispatcher_fork_reg = qore_register_fork_handler(QFR_MODULE_LEAF, "oracle_aq_callbacks",
       AQCallbackDispatcher::forkPrepare, AQCallbackDispatcher::forkParent, AQCallbackDispatcher::forkChild,
       &aqCallbackDispatcher);
-   if (!aq_callback_thread_fork_reg || !aq_subscription_fork_reg || !aq_callback_dispatcher_fork_reg) {
+   // the holders of the registry's lock take the dispatcher's lock (see AQQueuePriv::notify()), so it ranks below it,
+   // and no lock of the library
+   aq_notify_registry_fork_reg = qore_register_fork_handler(QFR_MODULE_LEAF - 1, "oracle_aq_notify_registry",
+      AQNotifyRegistry<AQQueuePriv>::forkPrepare, AQNotifyRegistry<AQQueuePriv>::forkParent,
+      AQNotifyRegistry<AQQueuePriv>::forkChild, &aqNotifyRegistry);
+   if (!aq_callback_thread_fork_reg || !aq_subscription_fork_reg || !aq_callback_dispatcher_fork_reg
+         || !aq_notify_registry_fork_reg) {
       aq_unregister_fork_handlers();
       return -1;
    }
@@ -738,10 +760,18 @@ void aq_module_delete() {
    aq_unregister_fork_handlers();
 }
 
-// called on the Oracle client's notification thread, which holds a lock of the client's notification listener: the
-// notification is queued for the dispatch thread (see AQCallbackDispatcher)
-void on_async_message(OCI_Dequeue* deq) {
-   reinterpret_cast<AQQueuePriv*>(deq->user_ctx)->postAsyncMessage();
+// the notification callback of every subscription, called on the Oracle client's notification thread, which holds a
+// lock of the client's notification listener: the notification is queued for the dispatch thread (see
+// AQCallbackDispatcher); the context is the subscription's token, never a pointer (see AQNotifyRegistry)
+static ub4 aq_oci_notify(void* ctx, OCISubscription* subscrhp, void* payload, ub4 paylen, void* desc, ub4 mode) {
+   AQQueuePriv::notify(reinterpret_cast<uintptr_t>(ctx));
+   return OCI_SUCCESS;
+}
+
+// the context of the subscription with the given identifier that the Oracle client passes to aq_oci_notify()
+static void* aq_notify_ctx(uint64_t subscription) {
+   assert(static_cast<uintptr_t>(subscription));
+   return reinterpret_cast<void*>(static_cast<uintptr_t>(subscription));
 }
 
 bool check_hash_key(const QoreHashNode* h, const char* key, const char* err, std::string& value,
@@ -777,6 +807,14 @@ AQQueuePriv::AQQueuePriv(Datasource *ds, const QoreStringNode *tname, const Qore
 
 AQQueuePriv::~AQQueuePriv() {
    //printd(5, "AQQueuePriv::~AQQueuePriv() this: %p\n", this);
+   // a subscription is removed from the registry of the notification callback when it ends, before the object can be
+   // freed (see clearSubscriptionUnlocked()); a child process created with fork() abandons the parent's subscription
+   // and never accesses the registry
+   assert(isForkedChild() || !m_subscription);
+   if (m_subscription && !isForkedChild()) {
+      // no notification may find a freed object
+      aqNotifyRegistry.remove(static_cast<uintptr_t>(m_subscription));
+   }
    assert(!m_enqueue);
    assert(!m_dequeue);
    assert(!m_typeInfo);
@@ -888,8 +926,13 @@ int AQQueuePriv::reconnectSubscriptionUnlocked(ExceptionSink* xsink) {
    if (!checkDequeueUnlocked(qoreObject(), xsink))
       return -1;
 
-   if (!OCI_DequeueSubscribe(&m_conn->ocilib, m_dequeue, m_port, m_timeout, on_async_message, xsink))
+   // the subscription continues with its identifier, which is still registered (see clearSubscriptionUnlocked())
+   assert(m_subscription);
+   assert(aqNotifyRegistry.contains(static_cast<uintptr_t>(m_subscription)));
+   if (!OCI_DequeueSubscribe(&m_conn->ocilib, m_dequeue, m_port, m_timeout, aq_oci_notify,
+         aq_notify_ctx(m_subscription), xsink)) {
       return -1;
+   }
 
    m_hasSubscription = true;
 
@@ -1227,8 +1270,6 @@ bool AQQueuePriv::checkDequeueUnlocked(QoreObject* self, ExceptionSink *xsink) {
             xsink->raiseException("AQQUEUE-ERROR", "failed to initialize queue");
          return false;
       }
-      // the subscription callback finds the object and its sandbox through the private data
-      m_dequeue->user_ctx = (void*)this;
       //printd(5, "AQQueuePriv::checkDequeueUnlocked() this: %p DEQUEUE ptr: %p msg: %p m_typeInfo: %p msg->typinfo: %p (%s)\n", this, m_dequeue, m_dequeue->msg, m_typeInfo, m_dequeue->msg->typinf, m_dequeue->msg->typinf->name);
    }
    return true;
@@ -1345,37 +1386,66 @@ void AQQueuePriv::notifySubscriptionLost() {
    }
 }
 
-void AQQueuePriv::postAsyncMessage() {
-   QoreObject* obj;
-   uint64_t subscription;
-   {
-      std::lock_guard<std::mutex> sl(m_sandbox_lock);
-      obj = m_self;
-      subscription = m_subscription;
-   }
-   if (!subscription) {
-      // the subscription has been stopped
-      return;
-   }
-   assert(obj);
-   switch (aqCallbackDispatcher.post(AQCallbackDispatcher::Kind::AsyncMessage, this, obj, subscription)) {
-      case AQCallbackDispatcher::PostResult::Queued:
-         break;
-      case AQCallbackDispatcher::PostResult::Failed: {
-         // the dispatch thread cannot be started: the callback is made here, on the notification thread
-         ref();
-         obj->tRef();
-         QoreForeignThreadHelper qfth(aqCallbackThreadManager.getTid());
-         deliverAsyncMessage(obj, subscription);
-         obj->tDeref();
-         deref();
-         break;
+AQQueuePriv::NotifyResult AQQueuePriv::notify(uintptr_t token) {
+   // read before the registry's lock is taken: reading it takes a lock of the library, which fork() takes before the
+   // registry's lock (see aq_register_fork_handlers())
+   size_t stack_size = q_thread_get_stack_size();
+   NotifyResult rv = NotifyResult::Dropped;
+   // set if the callback must be made on this thread
+   AQQueuePriv* priv = nullptr;
+   QoreObject* obj = nullptr;
+   uint64_t subscription = 0;
+   aqNotifyRegistry.with(token, [&](AQQueuePriv* q) {
+      // the object and its private data stay valid while the subscription is registered: it is removed before they can
+      // be freed (see clearSubscriptionUnlocked())
+      QoreObject* self;
+      uint64_t id;
+      {
+         std::lock_guard<std::mutex> sl(q->m_sandbox_lock);
+         self = q->m_self;
+         id = q->m_subscription;
       }
-      case AQCallbackDispatcher::PostResult::Stopped:
-         // a late notification (for a subscription that outlived every Program) after the module's delete function
-         // stopped the dispatcher: the module's Qore state is being freed, so the notification is dropped
-         break;
+      if (!id) {
+         // the subscription has been stopped and is being removed
+         return;
+      }
+      assert(self);
+      switch (aqCallbackDispatcher.post(stack_size, AQCallbackDispatcher::Kind::AsyncMessage, q, self, id)) {
+         case AQCallbackDispatcher::PostResult::Queued:
+            // the dispatcher took the references for the queued callback
+            rv = NotifyResult::Queued;
+            break;
+         case AQCallbackDispatcher::PostResult::Failed:
+            // the dispatch thread cannot be started: the callback is made on this thread once the registry's lock is
+            // released; the references are taken now, while the subscription is registered, as the object can be
+            // freed as soon as the lock is released
+            q->ref();
+            self->tRef();
+            priv = q;
+            obj = self;
+            subscription = id;
+            rv = NotifyResult::Made;
+            break;
+         case AQCallbackDispatcher::PostResult::Stopped:
+            // a late notification (for a subscription that outlived every Program) after the module's delete function
+            // stopped the dispatcher: the module's Qore state is being freed, so the notification is dropped
+            rv = NotifyResult::Stopped;
+            break;
+      }
+   });
+   if (priv) {
+      // the callback thread ID is reserved while the callback is made, also if the subscription ends meanwhile (and
+      // releases its own reservation); reserving it takes a lock of the library, so not under the registry's lock
+      aqCallbackThreadManager.inc();
+      {
+         QoreForeignThreadHelper qfth(aqCallbackThreadManager.getTid());
+         priv->deliverAsyncMessage(obj, subscription);
+         obj->tDeref();
+      }
+      aqCallbackThreadManager.dec();
+      priv->deref();
    }
+   return rv;
 }
 
 void AQQueuePriv::deliverAsyncMessage(QoreObject* obj, uint64_t subscription) {
@@ -1399,15 +1469,24 @@ void AQQueuePriv::deliverAsyncMessage(QoreObject* obj, uint64_t subscription) {
    obj->evalMethod("onAsyncMessage", 0, &xsink);
 }
 
-void AQQueuePriv::endSubscriptionUnlocked() {
+void AQQueuePriv::clearSubscriptionUnlocked() {
+   uint64_t id;
    {
       std::lock_guard<std::mutex> sl(m_sandbox_lock);
+      id = m_subscription;
       m_subscription = 0;
 #ifdef DEBUG
       // a loss forced for the subscription ends with it (see dbgForceLost())
       m_dbg_lost.store(false);
 #endif
    }
+   // removed without the lock of the sandbox, which a notification takes under the lock of the registry; once removed,
+   // no notification finds the object (see notify())
+   aqNotifyRegistry.remove(static_cast<uintptr_t>(id));
+}
+
+void AQQueuePriv::endSubscriptionUnlocked() {
+   clearSubscriptionUnlocked();
    aqCallbackThreadManager.dec();
 }
 
@@ -1417,7 +1496,7 @@ QoreValue AQQueuePriv::dbgWithLock(const ResolvedCallReferenceNode* code, Except
    return code->execValue(nullptr, xsink);
 }
 
-QoreValue aq_dbg_with_queue_lock(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_with_queue_lock(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    QoreObject* obj = get_param_value(args, 0).get<QoreObject>();
    const ResolvedCallReferenceNode* code = get_param_value(args, 1).get<const ResolvedCallReferenceNode>();
    PrivateDataRefHolder<AQQueuePriv> priv(obj, CID_AQQUEUE, xsink);
@@ -1474,7 +1553,7 @@ QoreValue AQQueuePriv::dbgCallback(bool lost, bool here, ExceptionSink* xsink) {
    return new QoreStringNode("stopped");
 }
 
-QoreValue aq_dbg_callback(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_callback(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    QoreObject* obj = get_param_value(args, 0).get<QoreObject>();
    bool lost = get_param_value(args, 1).getAsBool();
    bool here = get_param_value(args, 2).getAsBool();
@@ -1485,12 +1564,12 @@ QoreValue aq_dbg_callback(const QoreListNode* args, RuntimeConfig& rc, Exception
    return priv->dbgCallback(lost, here, xsink);
 }
 
-QoreValue aq_dbg_fail_dispatch(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_fail_dispatch(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    aqCallbackDispatcher.dbgSetFail(get_param_value(args, 0).getAsBool());
    return QoreValue();
 }
 
-QoreValue aq_dbg_force_lost(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_force_lost(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    QoreObject* obj = get_param_value(args, 0).get<QoreObject>();
    PrivateDataRefHolder<AQQueuePriv> priv(obj, CID_AQQUEUE, xsink);
    if (priv) {
@@ -1499,7 +1578,7 @@ QoreValue aq_dbg_force_lost(const QoreListNode* args, RuntimeConfig& rc, Excepti
    return QoreValue();
 }
 
-QoreValue aq_dbg_check_now(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_check_now(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    return aqSubscriptionManager.dbgCheckNow();
 }
 
@@ -1527,7 +1606,7 @@ struct AQDbgNotifyArgs {
 };
 }
 
-QoreValue aq_dbg_notify(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_notify(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    const QoreListNode* l = get_param_value(args, 0).get<const QoreListNode>();
    size_t stack_size = q_thread_get_stack_size();
    AQDbgNotifyArgs a;
@@ -1569,7 +1648,84 @@ QoreValue aq_dbg_notify(const QoreListNode* args, RuntimeConfig& rc, ExceptionSi
    return static_cast<int64>(reinterpret_cast<uintptr_t>(reinterpret_cast<void*>(a.thread)));
 }
 
-QoreValue aq_dbg_stop_and_post(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+DLLLOCAL QoreValue aq_dbg_subscription_token(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+   QoreObject* obj = get_param_value(args, 0).get<QoreObject>();
+   PrivateDataRefHolder<AQQueuePriv> priv(obj, CID_AQQUEUE, xsink);
+   if (!priv) {
+      return QoreValue();
+   }
+   return static_cast<int64>(priv->subscriptionToken());
+}
+
+namespace {
+// the tokens whose notifications aq_dbg_notify_tokens() delivers, and the results
+struct AQDbgNotifyTokenArgs {
+   std::vector<uintptr_t> tokens;
+   std::vector<AQQueuePriv::NotifyResult> results;
+
+   // delivers the notifications on a thread that Qore did not start, as the Oracle client's notification thread
+   static void* run(void* arg) {
+      AQDbgNotifyTokenArgs* a = static_cast<AQDbgNotifyTokenArgs*>(arg);
+      for (uintptr_t token : a->tokens) {
+         // the vector has room for every result (see aq_dbg_notify_tokens())
+         a->results.push_back(AQQueuePriv::notify(token));
+      }
+      return nullptr;
+   }
+};
+
+const char* aq_notify_result_name(AQQueuePriv::NotifyResult r) {
+   switch (r) {
+      case AQQueuePriv::NotifyResult::Dropped: return "dropped";
+      case AQQueuePriv::NotifyResult::Queued: return "queued";
+      case AQQueuePriv::NotifyResult::Made: return "made";
+      case AQQueuePriv::NotifyResult::Stopped: return "stopped";
+   }
+   assert(false);
+   return "unknown";
+}
+}
+
+DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+   const QoreListNode* l = get_param_value(args, 0).get<const QoreListNode>();
+   size_t stack_size = q_thread_get_stack_size();
+   AQDbgNotifyTokenArgs a;
+   try {
+      a.tokens.reserve(l->size());
+      a.results.reserve(l->size());
+   } catch (std::bad_alloc&) {
+      xsink->outOfMemory();
+      return QoreValue();
+   }
+   ConstListIterator i(l);
+   while (i.next()) {
+      QoreValue v = i.getValue();
+      if (v.getType() != NT_INT) {
+         xsink->raiseException("AQQUEUE-ERROR", "expecting a list of subscription tokens (int); got type '%s'",
+            v.getTypeName());
+         return QoreValue();
+      }
+      a.tokens.push_back(static_cast<uintptr_t>(v.getAsBigInt()));
+   }
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   pthread_attr_setstacksize(&attr, stack_size);
+   pthread_t thread;
+   int rc_create = pthread_create(&thread, &attr, &AQDbgNotifyTokenArgs::run, &a);
+   pthread_attr_destroy(&attr);
+   if (rc_create) {
+      xsink->raiseErrnoException("THREAD-CREATION-FAILURE", rc_create, "could not create the notification thread");
+      return QoreValue();
+   }
+   pthread_join(thread, nullptr);
+   ReferenceHolder<QoreListNode> rv(new QoreListNode(stringTypeInfo), xsink);
+   for (AQQueuePriv::NotifyResult r : a.results) {
+      rv->push(new QoreStringNode(aq_notify_result_name(r)), xsink);
+   }
+   return rv.release();
+}
+
+DLLLOCAL QoreValue aq_dbg_stop_and_post(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
    ReferenceHolder<QoreHashNode> rv(new QoreHashNode(autoTypeInfo), xsink);
    // a callback that is posted before the module is deleted is made on a new thread
    unsigned dispatcher_threads = aqCallbackDispatcher.dbgThreadsStarted();
@@ -1621,7 +1777,7 @@ void AQQueuePriv::startSubscription(QoreObject* self, unsigned port, int64 timeo
       return;
 
    {
-      // m_self is read by the Oracle client's notification thread with the subscription (see postAsyncMessage())
+      // m_self is read by the Oracle client's notification thread with the subscription (see notify())
       std::lock_guard<std::mutex> sl(m_sandbox_lock);
       m_self = self;
    }
@@ -1652,13 +1808,26 @@ void AQQueuePriv::startSubscription(QoreObject* self, unsigned port, int64 timeo
    // the callbacks of the subscription run under the sandbox of the code that starts it, and the notifications are
    // delivered for its identifier; both are set before the subscription is registered, so that they are there for the
    // first notification
+   uint64_t id;
+   // the identifier is also the context that the Oracle client passes to the notification callback, which cannot be 0
+   // (where a pointer is narrower than the identifier, it is the identifier's low bits)
+   do {
+      id = ++aq_last_subscription;
+   } while (!static_cast<uintptr_t>(id));
    {
       std::lock_guard<std::mutex> sl(m_sandbox_lock);
       m_sandbox = std::make_shared<const QoreSandboxCapture>();
-      m_subscription = ++aq_last_subscription;
+      m_subscription = id;
+   }
+   // the notification callback finds the object through the registry, never through a pointer that the Oracle client
+   // keeps (see notify())
+   if (aqNotifyRegistry.add(static_cast<uintptr_t>(id), this)) {
+      endSubscriptionUnlocked();
+      xsink->outOfMemory();
+      return;
    }
 
-   if (!OCI_DequeueSubscribe(&m_conn->ocilib, m_dequeue, port, timeout, on_async_message, xsink)) {
+   if (!OCI_DequeueSubscribe(&m_conn->ocilib, m_dequeue, port, timeout, aq_oci_notify, aq_notify_ctx(id), xsink)) {
       endSubscriptionUnlocked();
       if (!*xsink)
          xsink->raiseException("AQQUEUE-ERROR", "unknown error starting the subscription");
@@ -1691,13 +1860,9 @@ int AQQueuePriv::stopSubscriptionUnlocked(ExceptionSink *xsink, bool release_cal
    assert(m_hasSubscription);
 
    if (release_callback_thread) {
-      // no notification that has not been delivered yet is delivered from now on (see deliverAsyncMessage())
-      std::lock_guard<std::mutex> sl(m_sandbox_lock);
-      m_subscription = 0;
-#ifdef DEBUG
-      // a loss forced for the subscription ends with it (see dbgForceLost())
-      m_dbg_lost.store(false);
-#endif
+      // no notification that has not been delivered yet is delivered from now on (see deliverAsyncMessage()), and
+      // no notification finds the object from now on (see notify())
+      clearSubscriptionUnlocked();
    }
    bool b = OCI_DequeueUnsubscribe(&m_conn->ocilib, m_dequeue, xsink);
    if (release_callback_thread) {

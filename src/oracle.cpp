@@ -77,6 +77,15 @@ DLLLOCAL QoreValue aq_dbg_check_now(const QoreListNode* args, RuntimeConfig& rc,
 //! order, on a new thread that Qore did not start, as the Oracle client's notification thread does, waits for the
 //! thread, and returns its OS thread (see dbg_native_thread_id()); DEBUG builds only
 DLLLOCAL QoreValue aq_dbg_notify(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_aq_subscription_token(AQQueue queue): returns the token of the queue's active subscription that
+//! the Oracle client passes to the notification callback, or 0 if the queue has no active subscription (see
+//! AQNotifyRegistry); DEBUG builds only
+DLLLOCAL QoreValue aq_dbg_subscription_token(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_aq_notify_tokens(list<int> tokens): delivers a notification for each token, in order, on a new
+//! thread that Qore did not start, as the Oracle client's notification thread calls the notification callback with
+//! a subscription's context, waits for the thread, and returns the result of each (\c "dropped", \c "queued",
+//! \c "made" or \c "stopped"; see AQQueuePriv::notify()); DEBUG builds only
+DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 
 //! Qore::Oracle::dbg_native_thread_id(): returns an identifier of the calling OS thread, which, unlike the Qore
 //! thread ID, does not change when a thread that Qore did not start registers with Qore again; DEBUG builds only
@@ -600,6 +609,10 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
       bigIntTypeInfo, 0);
    OraNS.addBuiltinVariant("dbg_aq_notify", aq_dbg_notify, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
       bigIntTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "queues");
+   OraNS.addBuiltinVariant("dbg_aq_subscription_token", aq_dbg_subscription_token, QCF_NO_FLAGS, QDOM_THREAD_INFO,
+      bigIntTypeInfo, 1, QC_AQQUEUE->getTypeInfo(), QORE_PARAM_NO_ARG, "queue");
+   OraNS.addBuiltinVariant("dbg_aq_notify_tokens", aq_dbg_notify_tokens, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
+      listTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "tokens");
 #endif
 
    // register driver with DBI subsystem

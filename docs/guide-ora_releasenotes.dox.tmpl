@@ -19,6 +19,12 @@
       @ref oracle_connection_values for how the values are matched and for the limits
       (<a href="https://github.com/qoretechnologies/qore/issues/6991">issue 6991</a>,
       <a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>)
+    - fixed a possible crash (use of freed memory) when the Oracle client delivered an AQ notification while
+      @ref Qore::Oracle::AQQueue::stopSubscription() "AQQueue::stopSubscription()" stopped the subscription, the
+      queue was deleted, or the watchdog restored the subscription on a new connection: the client passed a pointer
+      to the queue's dequeue object to the notification callback; it now passes the subscription's identifier, and a
+      notification of a subscription that has ended is dropped
+      (<a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>)
     - fixed a memory leak when binding a named type (an object or a collection) that cannot be found: the type
       description that could not be made was not freed
       (<a href="https://github.com/qoretechnologies/qore/issues/7026">issue 7026</a>)

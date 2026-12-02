@@ -1,0 +1,49 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  aq-notify-registry.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Builds and runs the unit tests of the registry that the AQ notification callback finds its subscription in
+    (test/aq-notify-registry.cpp for src/AQNotifyRegistry.h, qore#7031); they need a C++ compiler (CXX, or c++), but
+    neither an Oracle client nor a server.
+*/
+
+%modern
+%no-child-restrictions
+
+%requires QUnit
+%requires Util
+
+%exec-class AqNotifyRegistryTest
+
+class AqNotifyRegistryTest inherits QUnit::Test {
+    constructor() : QUnit::Test("AQ notification registry", "1.0", \ARGV) {
+        addTestCase("AQ notification registry", \registryTest());
+        set_return_value(main());
+    }
+
+    registryTest() {
+        string cxx = ENV.CXX ?? "c++";
+        int rc;
+        backquote(sprintf("command -v %s >/dev/null 2>&1", cxx), \rc);
+        if (rc) {
+            testSkip(sprintf("no C++ compiler %y found", cxx));
+        }
+        string src = normalize_dir(get_script_dir() + "/aq-notify-registry.cpp");
+        string dir = sprintf("%s/aq-notify-registry-%d", tmp_location(), getpid());
+        if (mkdir(dir, 0700)) {
+            throw "TEST-ERROR", sprintf("cannot create %y: %s", dir, strerror());
+        }
+        string exe = dir + "/aq-notify-registry";
+        on_exit {
+            unlink(exe);
+            rmdir(dir);
+        }
+        string out = backquote(sprintf("%s -g -std=c++11 -Wall -Wextra -Werror -pthread '%s' -o '%s' 2>&1", cxx, src, exe),
+            \rc);
+        assertEq(0, rc, "the unit tests were built: " + out);
+        out = backquote(sprintf("'%s' 2>&1", exe), \rc);
+        assertEq(0, rc, "the unit tests passed: " + out);
+        assertRegex("all [0-9]+ registry checks passed", out);
+    }
+}

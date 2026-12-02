@@ -820,7 +820,6 @@ struct OCI_Dequeue
     OCIAQAgent         **agent_list;     /* array of agents objects */
     ub4                  agent_count;    /* number of agents objects */
     OCI_Agent           *agent;          /* pointer to agent object for listen call */
-    POCI_NOTIFY_AQ       callback;       /* user callback */
     OCISubscription     *subhp;          /* AQ subscription for async dequeueing */
     void                *user_ctx;       /* user context pointer */
 };

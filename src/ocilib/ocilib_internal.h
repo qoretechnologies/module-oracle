@@ -146,15 +146,6 @@ boolean OCI_API OCI_AgentSetAddress
  * callback.c
  * --------------------------------------------------------------------------------------------- */
 
-ub4 OCI_ProcNotifyMessages
-(
-    void            *ctx,
-    OCISubscription *subscrhp,
-    void            *payload,
-    ub4              paylen,
-    void            *desc,
-    ub4              mode
-);
 
 
 /* ------------------------------------------------------------------------ *
@@ -376,6 +367,28 @@ boolean OCI_API OCI_DequeueSetAgentList
  * OCI_DequeueSubscribe
  * --------------------------------------------------------------------------------------------- */
 
+/**
+ * @var POCI_NOTIFY_AQ
+ *
+ * @brief
+ * AQ notification callback prototype: the Oracle client's subscription callback (OCISubscriptionNotify), which the
+ * client calls on its notification thread with the context given to OCI_DequeueSubscribe().
+ *
+ * The context is an opaque value, not a pointer to the dequeue object: the client can deliver a notification while
+ * another thread unsubscribes and frees the dequeue object (and the connection that it belongs to), so the callback
+ * must find what it needs from the value without following a pointer that can be freed (qore#7031)
+ *
+ */
+typedef ub4 (*POCI_NOTIFY_AQ)
+(
+    void            *ctx,
+    OCISubscription *subscrhp,
+    void            *payload,
+    ub4              paylen,
+    void            *desc,
+    ub4              mode
+);
+
 OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
 (
     OCI_Library *pOCILib,
@@ -383,6 +396,7 @@ OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
     unsigned int    port,
     unsigned int    timeout,
     POCI_NOTIFY_AQ  callback,
+    void           *ctx,
     ExceptionSink* xsink
 );
 
