@@ -821,8 +821,8 @@ static AQCallbackDispatcher& aqCallbackDispatcher = *new AQCallbackDispatcher;
     AQQueuePriv::isForkedChild()).  It is never destroyed, so that a notification that the Oracle client's notification
     thread delivers while static objects are destroyed never uses a destroyed lock or map: after the queues were freed,
     it finds no subscription.  A subscription that is still active then (for example, the process ended with exit()
-    while a queue still held it) keeps its entry, and its notification reaches the dispatcher, which refuses it once the
-    process exits (see AQExitGate)
+    while a queue still held it) keeps its entry; its notification is dropped at the start of AQQueuePriv::notify() once
+    the process exits (see aq_exiting() and AQExitGate)
 */
 static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<AQQueuePriv>;
 
@@ -837,8 +837,9 @@ static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<A
     watchdog and the callback thread manager) are never destroyed, and no callback may run Qore code while the process
     exits: the dispatcher refuses every callback and makes no queued callback, and the watchdog starts no round, once
     the process exits (see aq_exiting()): once q_libqore_exiting() is true (set by %Qore's exit() before anything is
-    destroyed) or once this object is destroyed, for a process that ends otherwise.  Their threads are not joined, as they can be blocked in the Oracle client or in
-    Qore code.  When the module is deleted (aq_module_delete()), both have been stopped already.
+    destroyed) or once this object is destroyed, for a process that ends otherwise.  Their threads are not joined, as
+    they can be blocked in the Oracle client or in Qore code.  When the module is deleted (aq_module_delete()), both
+    have been stopped already.
 */
 class AQExitGate {
 public:
