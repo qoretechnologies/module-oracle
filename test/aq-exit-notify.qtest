@@ -1,0 +1,46 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# When a program ends with exit() while an AQ subscription is active, libc's exit() destroys the module's static
+# objects, but neither the library's cleanup nor the module's delete function runs.  A notification that the Oracle
+# client's notification thread delivers then must neither use a static object that has been destroyed (the callback
+# dispatcher and the callback thread manager) nor start a thread that runs Qore code: it must be dropped
+# (qoretechnologies/qore#8289).
+#
+# The child process (aq-exit-notify-child.q) registers a subscription without a connection with the debug hook
+# Qore::Oracle::dbg_aq_notify_at_exit(), whose notification the module delivers from a static object that is
+# destroyed after the callback dispatcher, and ends with exit().  It needs a debug build of the module, and no
+# database.
+
+%modern
+%no-child-restrictions
+
+%requires QUnit
+
+%exec-class AqExitNotifyTest
+
+class AqExitNotifyTest inherits QUnit::Test {
+    constructor() : QUnit::Test("AqExitNotify", "1.0") {
+        addTestCase("notification at exit", \testNotifyAtExit());
+        set_return_value(main());
+    }
+
+    testNotifyAtExit() {
+        # the child is run with the qore binary, never with this test's own executable
+        string cmd = sprintf("%s --enable-debug '%s/aq-exit-notify-child.q' 2>&1", ENV.QORE_BINARY ?? "qore",
+            get_script_dir());
+        int rc;
+        string out = backquote(cmd, \rc);
+        if (out =~ /^SKIP$/m) {
+            testSkip("the test needs a debug build of the module");
+        }
+        assertEq(0, rc, "the child ended with exit(0): " + out);
+        assertRegex("^token: [1-9][0-9]*$", out, "the subscription was registered: " + out);
+        # the notification found the active subscription and was refused by the dispatcher, which was closed when the
+        # process began to exit
+        assertRegex("^AQ-EXIT-NOTIFY: stopped$", out, "the notification was dropped: " + out);
+        # no callback was made while the process exited
+        assertNRegex("AQ-EXIT-CALLBACK", out, "no callback was made: " + out);
+    }
+}

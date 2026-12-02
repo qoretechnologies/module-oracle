@@ -184,6 +184,26 @@ public:
    DLLLOCAL NotifyResult dbgNotify() {
       return notify(subscriptionToken());
    }
+
+   //! Creates a queue without a connection whose subscription is registered for the notification callback with the
+   //! given object, as if it had been started; DEBUG builds only
+   /** Lets the tests deliver notifications through AQQueuePriv::notify() without a database (see
+       dbg_aq_notify_at_exit()); the subscription is ended with dbgEndFakeSubscription(), and its callback, if made,
+       calls AQQueue::onAsyncMessage() on the object.  No thread ID is reserved for it, and the watchdog does not
+       check it.
+
+       @return the queue (referenced), or nullptr if an exception was raised
+   */
+   DLLLOCAL static AQQueuePriv* dbgFakeSubscription(QoreObject* self, ExceptionSink* xsink);
+
+   //! Ends a subscription that dbgFakeSubscription() registered; DEBUG builds only
+   DLLLOCAL void dbgEndFakeSubscription() {
+      clearSubscriptionUnlocked();
+      // the capture is released without the lock (see startSubscription())
+      std::shared_ptr<const QoreSandboxCapture> sandbox;
+      std::lock_guard<std::mutex> sl(m_sandbox_lock);
+      m_sandbox.swap(sandbox);
+   }
 #endif
 
    //! Returns true in a child process created with fork() after the object was created
@@ -196,6 +216,11 @@ public:
    }
 
 private:
+#ifdef DEBUG
+   //! the queue of dbgFakeSubscription(): no connection, no session
+   DLLLOCAL explicit AQQueuePriv(QoreObject* self);
+#endif
+
    //! the process that created the object; see isForkedChild()
    const pid_t m_pid = getpid();
    // mutex for atomicity

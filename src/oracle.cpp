@@ -86,6 +86,13 @@ DLLLOCAL QoreValue aq_dbg_subscription_token(const QoreListNode* args, RuntimeCo
 //! a subscription's context, waits for the thread, and returns the result of each (\c "dropped", \c "queued",
 //! \c "made" or \c "stopped"; see AQQueuePriv::notify()); DEBUG builds only
 DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_aq_notify_at_exit(object obj): registers a subscription without a connection whose
+//! AQQueue::onAsyncMessage() callback is made on the object, and arms a static object that delivers a notification of
+//! it, as the Oracle client's notification thread does, when the static objects are destroyed as the process ends
+//! with exit(), and prints the result on stderr (\c "AQ-EXIT-NOTIFY: <result>", see AQQueuePriv::notify()); returns
+//! the subscription's token; nothing is delivered if the process ends normally (see test/aq-exit-notify.qtest); DEBUG
+//! builds only
+DLLLOCAL QoreValue aq_dbg_notify_at_exit(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 
 //! Qore::Oracle::dbg_oci_check_status(int status, *string who): handles an OCI status as checkerr() does for the
 //! statuses that need no connection (QoreOracleConnection::checkStatus()), and returns its result; DEBUG builds only
@@ -637,6 +644,8 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
       bigIntTypeInfo, 1, QC_AQQUEUE->getTypeInfo(), QORE_PARAM_NO_ARG, "queue");
    OraNS.addBuiltinVariant("dbg_aq_notify_tokens", aq_dbg_notify_tokens, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
       listTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "tokens");
+   OraNS.addBuiltinVariant("dbg_aq_notify_at_exit", aq_dbg_notify_at_exit, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
+      bigIntTypeInfo, 1, objectTypeInfo, QORE_PARAM_NO_ARG, "obj");
 #endif
 
    // register driver with DBI subsystem

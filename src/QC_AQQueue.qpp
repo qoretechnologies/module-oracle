@@ -443,6 +443,13 @@ AQSubscriptionManager aqSubscriptionManager;
     another subscription left, even if both run code of the same Program.  The thread runs while callbacks are queued;
     a finished thread is joined when the next callback starts a new one and when the module is deleted.
 */
+#ifdef DEBUG
+// set when the callback dispatcher is destroyed; a callback posted afterwards is a use of the destroyed dispatcher
+// (qoretechnologies/qore#8289, see test/aq-exit-notify.qtest); constant-initialized and trivially destructible, so it
+// is valid while static objects are destroyed
+static std::atomic<bool> aq_dbg_dispatcher_destroyed{false};
+#endif
+
 class AQCallbackDispatcher {
 public:
    //! the callbacks that the thread makes
@@ -471,6 +478,9 @@ public:
    DLLLOCAL ~AQCallbackDispatcher() {
       assert(queue.empty());
       assert(!running);
+#ifdef DEBUG
+      aq_dbg_dispatcher_destroyed.store(true);
+#endif
    }
 
    //! Queues a callback for the given queue
@@ -501,6 +511,8 @@ public:
    */
    DLLLOCAL PostResult post(size_t stack_size, AQThreadJoiner& finished, Kind kind, AQQueuePriv* priv,
          QoreObject* obj, uint64_t subscription) {
+      // no callback may be posted once the dispatcher has been destroyed
+      assert(!aq_dbg_dispatcher_destroyed.load());
       AutoLocker al(l);
       if (stopped) {
          // the module is being deleted: the Qore objects must no longer be referenced or called
@@ -693,6 +705,37 @@ public:
    }
 };
 
+#ifdef DEBUG
+// delivers a notification of a subscription as the Oracle client's notification thread does while the process exits
+// (see dbg_aq_notify_at_exit()); defined before the callback dispatcher, so that it is destroyed after it
+/** Its destructor runs when the static objects are destroyed at the end of the process, as libc's exit() destroys
+    them in the reverse order of their construction; a notification that the Oracle client's notification thread
+    delivers then must not reach an object that has been destroyed (qoretechnologies/qore#8289).
+*/
+class AQDbgExitNotifier {
+public:
+   DLLLOCAL ~AQDbgExitNotifier() {
+      deliver();
+   }
+
+   //! registers a subscription without a connection for the object, whose notification is delivered when the
+   //! notifier is destroyed; returns its token, or 0 if an exception was raised
+   DLLLOCAL int64 arm(QoreObject* self, ExceptionSink* xsink);
+
+   //! ends the subscription without delivering its notification; called when the module is deleted
+   DLLLOCAL void disarm();
+
+private:
+   //! the queue of the subscription (referenced), if armed
+   std::atomic<AQQueuePriv*> queue{nullptr};
+
+   //! delivers the notification on a new thread that Qore did not start and reports its result on stderr
+   DLLLOCAL void deliver();
+};
+
+static AQDbgExitNotifier aqDbgExitNotifier;
+#endif
+
 AQCallbackDispatcher aqCallbackDispatcher;
 
 // the active subscriptions, by the token that the Oracle client passes to the notification callback (qore#7031)
@@ -772,6 +815,10 @@ int aq_register_fork_handlers() {
 
 DLLLOCAL void aq_module_delete();
 void aq_module_delete() {
+#ifdef DEBUG
+   // no notification is delivered when the process ends normally
+   aqDbgExitNotifier.disarm();
+#endif
    // no subscription is reported lost once the watchdog is stopped
    aqSubscriptionManager.stop();
    aqCallbackDispatcher.stop();
@@ -1761,6 +1808,113 @@ DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig&
       rv->push(new QoreStringNode(aq_notify_result_name(r)), xsink);
    }
    return rv.release();
+}
+
+AQQueuePriv::AQQueuePriv(QoreObject* self)
+    : m_conn(nullptr),
+      m_ds(nullptr),
+      m_tname(nullptr),
+      m_qname(nullptr),
+      m_typeInfo(nullptr),
+      m_enqueue(nullptr),
+      m_dequeue(nullptr),
+      m_port(0),
+      m_timeout(0),
+      m_hasSubscription(false),
+      valid(false),
+      m_self(self) {
+}
+
+AQQueuePriv* AQQueuePriv::dbgFakeSubscription(QoreObject* self, ExceptionSink* xsink) {
+   ReferenceHolder<AQQueuePriv> q(new AQQueuePriv(self), xsink);
+   uint64_t id;
+   do {
+      id = ++aq_last_subscription;
+   } while (!static_cast<uintptr_t>(id));
+   {
+      std::shared_ptr<const QoreSandboxCapture> sandbox = std::make_shared<const QoreSandboxCapture>();
+      std::lock_guard<std::mutex> sl(q->m_sandbox_lock);
+      q->m_sandbox.swap(sandbox);
+      q->m_subscription = id;
+   }
+   if (aqNotifyRegistry.add(static_cast<uintptr_t>(id), *q)) {
+      q->dbgEndFakeSubscription();
+      xsink->outOfMemory();
+      return nullptr;
+   }
+   return q.release();
+}
+
+int64 AQDbgExitNotifier::arm(QoreObject* self, ExceptionSink* xsink) {
+   ReferenceHolder<AQQueuePriv> q(AQQueuePriv::dbgFakeSubscription(self, xsink), xsink);
+   if (!q) {
+      return 0;
+   }
+   int64 token = static_cast<int64>(q->subscriptionToken());
+   AQQueuePriv* none = nullptr;
+   if (!queue.compare_exchange_strong(none, *q)) {
+      q->dbgEndFakeSubscription();
+      xsink->raiseException("AQQUEUE-ERROR", "a notification at exit has already been armed");
+      return 0;
+   }
+   q.release();
+   return token;
+}
+
+void AQDbgExitNotifier::disarm() {
+   AQQueuePriv* q = queue.exchange(nullptr);
+   if (q) {
+      q->dbgEndFakeSubscription();
+      q->deref();
+   }
+}
+
+namespace {
+// the notification that AQDbgExitNotifier::deliver() delivers, and its result
+struct AQDbgExitNotifyArgs {
+   uintptr_t token;
+   const char* result = "not delivered";
+
+   // delivers the notification on a thread that Qore did not start, as the Oracle client's notification thread; no
+   // exception may leave the thread
+   static void* run(void* arg) {
+      AQDbgExitNotifyArgs* a = static_cast<AQDbgExitNotifyArgs*>(arg);
+      try {
+         a->result = aq_notify_result_name(AQQueuePriv::notify(a->token));
+#ifdef __GLIBCXX__
+      } catch (abi::__forced_unwind&) {
+         throw;
+#endif
+      } catch (...) {
+         a->result = "exception";
+      }
+      return nullptr;
+   }
+};
+}
+
+void AQDbgExitNotifier::deliver() {
+   // the queue is not freed: the process is ending, and its object and sandbox capture can belong to Qore state that
+   // is no longer valid
+   AQQueuePriv* q = queue.exchange(nullptr);
+   if (!q) {
+      return;
+   }
+   AQDbgExitNotifyArgs a;
+   a.token = q->subscriptionToken();
+   pthread_t thread;
+   int rc = pthread_create(&thread, nullptr, &AQDbgExitNotifyArgs::run, &a);
+   if (rc) {
+      fprintf(stderr, "AQ-EXIT-NOTIFY: no thread: %s\n", strerror(rc));
+   } else {
+      pthread_join(thread, nullptr);
+      fprintf(stderr, "AQ-EXIT-NOTIFY: %s\n", a.result);
+   }
+   fflush(stderr);
+}
+
+DLLLOCAL QoreValue aq_dbg_notify_at_exit(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+   return aqDbgExitNotifier.arm(get_param_value(args, 0).get<QoreObject>(), xsink);
 }
 
 DLLLOCAL QoreValue aq_dbg_stop_and_post(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
