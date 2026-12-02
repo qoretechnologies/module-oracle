@@ -696,9 +696,10 @@ AQCallbackDispatcher aqCallbackDispatcher;
 /** Its lock is held while a notification takes the queue's sandbox lock and the dispatcher's lock (see
     AQQueuePriv::notify()); it is a fork handler lock of its own (see aq_register_fork_handlers()).  In a child process
     created with fork(), the entries of the parent's subscriptions stay until their objects are freed (see
-    AQQueuePriv::isForkedChild())
+    AQQueuePriv::isForkedChild()).  It is never destroyed: the Oracle client's notification thread can still deliver a
+    notification while the process exits, and then finds no subscription instead of a destroyed lock
 */
-static AQNotifyRegistry<AQQueuePriv> aqNotifyRegistry;
+static AQNotifyRegistry<AQQueuePriv>& aqNotifyRegistry = *new AQNotifyRegistry<AQQueuePriv>;
 
 // the last subscription identifier that was assigned; see AQQueuePriv::startSubscription()
 static std::atomic<uint64_t> aq_last_subscription{0};
@@ -773,9 +774,14 @@ void aq_module_delete() {
 
 // the notification callback of every subscription, called on the Oracle client's notification thread, which holds a
 // lock of the client's notification listener: the notification is queued for the dispatch thread (see
-// AQCallbackDispatcher); the context is the subscription's token, never a pointer (see AQNotifyRegistry)
+// AQCallbackDispatcher); the context is the subscription's token, never a pointer (see AQNotifyRegistry); no exception
+// may leave it into the Oracle client's C code: a notification that cannot be queued is dropped
 static ub4 aq_oci_notify(void* ctx, OCISubscription* subscrhp, void* payload, ub4 paylen, void* desc, ub4 mode) {
-   AQQueuePriv::notify(reinterpret_cast<uintptr_t>(ctx));
+   try {
+      AQQueuePriv::notify(reinterpret_cast<uintptr_t>(ctx));
+   } catch (...) {
+      assert(false);
+   }
    return OCI_SUCCESS;
 }
 
