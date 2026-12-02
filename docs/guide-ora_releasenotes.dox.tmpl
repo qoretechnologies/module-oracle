@@ -10,7 +10,8 @@
       database and host values (including the service, SID, instance and host names of an Easy Connect string, a
       connect descriptor or the definition of a TNS alias, and <tt>host:port</tt>, but not a port on its own) are
       masked as \c **** in the messages of the Oracle client and server, which can
-      name them (for example an unknown service or TNS alias, or the user as the schema of an object); the \c ORA-
+      name them (for example an unknown service or TNS alias, or the user as the schema of an object), and in the
+      driver's own errors for named types, which can name the user as a type's schema; the \c ORA-
       code and the rest of the message are kept.  The password is masked only if it is unlikely to be text of a
       message template (at least 8 characters, with letters and digits in one run, and not shaped like a message
       code), as masking template text would show the password.
@@ -18,6 +19,15 @@
       @ref oracle_connection_values for how the values are matched and for the limits
       (<a href="https://github.com/qoretechnologies/qore/issues/6991">issue 6991</a>,
       <a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>)
+    - fixed a possible crash (use of freed memory) when the Oracle client delivered an AQ notification while
+      @ref Qore::Oracle::AQQueue::stopSubscription() "AQQueue::stopSubscription()" stopped the subscription, the
+      queue was deleted, or the watchdog restored the subscription on a new connection: the client passed a pointer
+      to the queue's dequeue object to the notification callback; it now passes the subscription's identifier, and a
+      notification of a subscription that has ended is dropped; the same applies to a notification delivered while a
+      process with an active subscription ends with \c exit(), which could use the driver's destroyed internal state
+      and start a callback during the exit
+      (<a href="https://github.com/qoretechnologies/qore/issues/7031">issue 7031</a>,
+      <a href="https://github.com/qoretechnologies/qore/issues/8289">issue 8289</a>)
     - fixed a memory leak when binding a named type (an object or a collection) that cannot be found: the type
       description that could not be made was not freed
       (<a href="https://github.com/qoretechnologies/qore/issues/7026">issue 7026</a>)

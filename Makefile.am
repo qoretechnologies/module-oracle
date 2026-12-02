@@ -15,6 +15,7 @@ noinst_HEADERS = src/oracle-config.h \
 	src/OraResultSet.h \
 	src/AQMessagePriv.h \
 	src/AQQueuePriv.h \
+	src/AQNotifyRegistry.h \
 	src/ocilib/oci_api.h \
 	src/ocilib/ocilib_checks.h \
 	src/ocilib/ocilib_internal.h \

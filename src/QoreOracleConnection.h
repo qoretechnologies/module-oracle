@@ -279,6 +279,59 @@ public:
 
     DLLLOCAL int checkerr(sword status, const char *query_name, ExceptionSink* xsink, bool* retry = nullptr);
 
+    //! handles the OCI statuses that need no connection: all but OCI_ERROR and OCI_SUCCESS_WITH_INFO
+    /** Used by checkerr(); raises the driver's exception for the status, whose description does not name the
+        connection's values (user name, password, database)
+
+        @param status the status of an OCI call: neither OCI_ERROR nor OCI_SUCCESS_WITH_INFO
+        @param query_name the name of the operation, or nullptr
+        @param xsink for exceptions
+
+        @return 0 for OCI_SUCCESS, -1 if an exception was raised
+    */
+    DLLLOCAL static int checkStatus(sword status, const char* query_name, ExceptionSink* xsink);
+
+    //! reads the diagnostic records of an OCI error handle, from the first, and passes each one's code and masked
+    //! message to the given function
+    /** Used by clearWarnings(), which raises a warning for each record.
+
+        @param get reads a record as OCIErrorGet() does: <tt>sword get(ub4 index, sb4* code, text* buf, ub4 size)</tt>;
+        the records end at the first index for which it does not return OCI_SUCCESS
+        @param secrets the connection's values, which are masked in the messages (see redact())
+        @param emit called for each record: <tt>void emit(int code, const std::string& desc)</tt>, with the message
+        without its trailing newlines and with the connection's values masked
+
+        @return the number of records read
+    */
+    template <typename Get, typename Emit>
+    DLLLOCAL static unsigned readDiagnostics(Get&& get, const qore_oracle_redact::secret_list_t& secrets,
+            Emit&& emit) {
+        // the largest message of the Oracle client, so that no connection value in it is cut (and not masked)
+        text errbuf[QORE_OCI_ERROR_MSG_SIZE];
+        unsigned count = 0;
+        for (ub4 ix = 1; ; ++ix) {
+            sb4 errcode = 0;
+            // empty unless the call sets it
+            errbuf[0] = 0;
+            if (get(ix, &errcode, errbuf, (ub4)sizeof(errbuf)) != OCI_SUCCESS) {
+                break;
+            }
+            // terminated in any case
+            errbuf[sizeof(errbuf) - 1] = 0;
+            std::string desc = remove_trailing_newlines((char*)errbuf);
+            qore_oracle_redact::redact(desc, secrets);
+            emit((int)errcode, desc);
+            ++count;
+        }
+        return count;
+    }
+
+    //! sets the keys of a warning event that doWarning() raises
+    DLLLOCAL static void setWarningEvent(QoreHashNode* h, const char* warn, const char* desc) {
+        h->setKeyValue("warning", new QoreStringNode(warn), nullptr);
+        h->setKeyValue("desc", new QoreStringNode(desc), nullptr);
+    }
+
     //! handles an OCI_ERROR status
     /** @param xsink for exceptions
         @param who the name of the operation that failed
@@ -363,24 +416,21 @@ public:
         qore_oracle_redact::redact(text, secrets);
     }
 
-    DLLLOCAL void clearWarnings() {
-        ub4 ix = 1;
-        sb4 errcode = 0;
-        // the largest message of the Oracle client, so that no connection value in it is cut (and not masked)
-        text errbuf[QORE_OCI_ERROR_MSG_SIZE];
+    //! raises an exception whose description is masked with redact()
+    /** For the driver's own descriptions that can name a connection value: the name of a named type that the caller
+        gives (as in bindOracleObject()) or that the server describes can be qualified with its schema, which is the
+        connection's user for the user's own types (qore#7031)
+    */
+    DLLLOCAL void raiseMaskedException(ExceptionSink* xsink, const char* err, const char* fmt, ...) const
+        QORE_PRINTF_FORMAT(4, 5);
 
-        while (true) {
-            // empty unless the call sets it
-            errbuf[0] = 0;
-            if (OCIErrorGet(errhp, ix, (text*)0, &errcode, errbuf, (ub4)sizeof(errbuf), OCI_HTYPE_ERROR)
-                    != OCI_SUCCESS) {
-                break;
-            }
-            std::string desc = remove_trailing_newlines((char*)errbuf);
-            redact(desc);
-            doWarning((int)errcode, "ORACLE-WARNING", desc.c_str());
-            ++ix;
-        }
+    //! raises a warning event for each diagnostic record of the connection's error handle (see readDiagnostics())
+    DLLLOCAL void clearWarnings() {
+        readDiagnostics([this] (ub4 ix, sb4* code, text* buf, ub4 size) -> sword {
+            return OCIErrorGet(errhp, ix, (text*)nullptr, code, buf, size, OCI_HTYPE_ERROR);
+        }, secrets, [this] (int code, const std::string& desc) {
+            doWarning(code, "ORACLE-WARNING", desc.c_str());
+        });
     }
 
     // logoff but do not process error return values
@@ -599,8 +649,7 @@ public:
             //printd(5, "QoreOracleConnection::doWarning() this: %p %s: %s: IGNORING WARNING (h: %p q: %p)\n", this, warn, desc, h, q);
             return;
         }
-        h->setKeyValue("warning", new QoreStringNode(warn), 0);
-        h->setKeyValue("desc", new QoreStringNode(desc), 0);
+        setWarningEvent(h, warn, desc);
         q->pushAndTakeRef(h);
         //printd(5, "QoreOracleConnection::doWarning() this: %p %s: %s: RAISED WARNING (q: %p size: %d)\n", this, warn, desc, q, q->size());
     }

@@ -27,6 +27,7 @@
 #include <qore/Qore.h>
 #include "oracle.h"
 #include "ocilib_internal.h"
+#include "AQNotifyRegistry.h"
 
 #include <atomic>
 #include <cstdint>
@@ -97,12 +98,37 @@ public:
    */
    DLLLOCAL void notifySubscriptionLost();
 
-   //! Called by the Oracle client's notification thread for a notification of the subscription
-   /** Queues the notification for the module's dispatch thread, which calls deliverAsyncMessage(): the notification
+   //! the result of notify()
+   enum class NotifyResult {
+      //! no active subscription has the token (it was stopped, or its queue was freed): the notification is dropped
+      Dropped,
+      //! the notification was queued for the dispatch thread
+      Queued,
+      //! the callback was made on the calling thread, as the dispatch thread could not be started
+      Made,
+      //! the dispatcher has been stopped, as the module is being deleted: the notification is dropped
+      Stopped,
+   };
+
+   //! Called by the Oracle client's notification thread for a notification of the subscription with the given token
+   /** The token is the context that the subscription was registered with (see AQNotifyRegistry): the queue is found
+       in the registry, and the references that the callback needs are taken under its lock, so that a notification
+       that the client delivers while another thread stops the subscription or frees the queue never uses a queue,
+       dequeue object or connection that has been freed (qore#7031).
+
+       Queues the notification for the module's dispatch thread, which calls deliverAsyncMessage(): the notification
        thread holds a lock of the Oracle client while it runs, which the client also takes when a subscription is
-       started or stopped, so it calls no %Qore code and takes no lock of the queue.
+       started or stopped, so it calls no %Qore code and takes no lock of the queue.  If the dispatch thread cannot be
+       started, the callback is made on the calling thread, with no lock held.
    */
-   DLLLOCAL void postAsyncMessage();
+   DLLLOCAL static NotifyResult notify(uintptr_t token);
+
+   //! Returns the token of the active subscription that the Oracle client passes to the notification callback, or 0
+   //! if the queue has no active subscription
+   DLLLOCAL uintptr_t subscriptionToken() const {
+      std::lock_guard<std::mutex> sl(m_sandbox_lock);
+      return static_cast<uintptr_t>(m_subscription);
+   }
 
    //! Calls AQQueue::onAsyncMessage() on the given object for a notification of the given subscription
    /** Called on the module's dispatch thread with no lock held (or on the notification thread if the dispatch thread
@@ -155,8 +181,28 @@ public:
    //! builds only
    /** Must be called on a thread that %Qore did not start (see aq_dbg_notify()).
    */
-   DLLLOCAL void dbgNotify() {
-      postAsyncMessage();
+   DLLLOCAL NotifyResult dbgNotify() {
+      return notify(subscriptionToken());
+   }
+
+   //! Creates a queue without a connection whose subscription is registered for the notification callback with the
+   //! given object, as if it had been started; DEBUG builds only
+   /** Lets the tests deliver notifications through AQQueuePriv::notify() without a database (see
+       dbg_aq_notify_at_exit()); the subscription is ended with dbgEndFakeSubscription(), and its callback, if made,
+       calls AQQueue::onAsyncMessage() on the object.  No thread ID is reserved for it, and the watchdog does not
+       check it.
+
+       @return the queue (referenced), or nullptr if an exception was raised
+   */
+   DLLLOCAL static AQQueuePriv* dbgFakeSubscription(QoreObject* self, ExceptionSink* xsink);
+
+   //! Ends a subscription that dbgFakeSubscription() registered; DEBUG builds only
+   DLLLOCAL void dbgEndFakeSubscription() {
+      clearSubscriptionUnlocked();
+      // the capture is released without the lock (see startSubscription())
+      std::shared_ptr<const QoreSandboxCapture> sandbox;
+      std::lock_guard<std::mutex> sl(m_sandbox_lock);
+      m_sandbox.swap(sandbox);
    }
 #endif
 
@@ -170,6 +216,11 @@ public:
    }
 
 private:
+#ifdef DEBUG
+   //! the queue of dbgFakeSubscription(): no connection, no session
+   DLLLOCAL explicit AQQueuePriv(QoreObject* self);
+#endif
+
    //! the process that created the object; see isForkedChild()
    const pid_t m_pid = getpid();
    // mutex for atomicity
@@ -204,7 +255,8 @@ private:
    std::shared_ptr<const QoreSandboxCapture> m_sandbox;
    //! the identifier of the active subscription, 0 if none; see deliverAsyncMessage()
    /** Kept when the watchdog restores the subscription, as the subscription continues; a new identifier is assigned
-       by every call of startSubscription()
+       by every call of startSubscription().  Also the token of the subscription in the registry of the notification
+       callback (see notify()), where the subscription is registered while it is active
    */
    uint64_t m_subscription = 0;
    //! protects m_sandbox, m_subscription and the reads of m_self that are made without the object lock, so that the
@@ -228,6 +280,9 @@ private:
    //! Ends the subscription after it was stopped or lost: its notifications are no longer delivered, and the
    //! subscription's callback thread ID is released
    DLLLOCAL void endSubscriptionUnlocked();
+   //! Clears the identifier of the active subscription and removes it from the registry of the notification callback;
+   //! no notification of the subscription is delivered afterwards
+   DLLLOCAL void clearSubscriptionUnlocked();
    DLLLOCAL int connectUnlocked(ExceptionSink *xsink);
    DLLLOCAL void disconnectUnlocked(ExceptionSink *xsink);
    DLLLOCAL bool checkDequeueUnlocked(QoreObject* self, ExceptionSink *xsink);

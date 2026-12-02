@@ -39,7 +39,10 @@
     own descriptions do not name them, and they are masked as \c **** in the messages of the Oracle client and
     server, which can name them: for example, an unknown service or TNS alias (\c ORA-12514, \c ORA-12154), a host
     without a listener (\c ORA-12541), or the user as the schema of an object (\c ORA-00942: <tt>table or view
-    "****"."T" does not exist</tt>).  The \c ORA- code and the rest of the message are kept; a port on its own is
+    "****"."T" does not exist</tt>).  They are also masked in the driver's own descriptions of the errors of named
+    types (objects and collections), which name the type as the caller gives it or as the server describes it: a type
+    of the user's schema can be named with the user as its schema (for example \c BIND-NTY-ERROR: <tt>... to object
+    attribute ****.T_OBJ.N</tt>).  The \c ORA- code and the rest of the message are kept; a port on its own is
     not masked, as port numbers are template text (for example \c 1521), but <tt>host:port</tt> is masked whole.
 
     How the values are matched:

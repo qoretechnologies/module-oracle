@@ -1,0 +1,221 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The Oracle client calls the notification callback of an AQ subscription on its notification thread with the context
+# that the subscription was registered with, and it can do so while another thread stops the subscription, deletes
+# the queue or restores the subscription on a new connection, which frees the queue's dequeue object, its connection
+# and finally the queue.  The context is therefore the subscription's token, never a pointer: the callback finds the
+# queue in a registry, which a subscription leaves before its queue can be freed, so that a notification of a stopped
+# subscription or of a deleted queue is dropped and never uses freed memory (qore#7031).
+#
+# The debug hook Qore::Oracle::dbg_aq_notify_tokens() delivers notifications for the given tokens as the Oracle
+# client's notification thread does, on a new thread that Qore did not start, and returns the result of each;
+# Qore::Oracle::dbg_aq_subscription_token() returns the token of a queue's active subscription.
+#
+# The test needs a debug build of the module and an Oracle database: QORE_DB_CONNSTR_ORACLE gives the connection of a
+# user that can create types and use DBMS_AQADM and DBMS_AQ.
+
+%modern
+
+%requires QUnit
+%requires Util
+%requires oracle
+
+%exec-class AqNotifyTokenTest
+
+#! a subscriber that reports its notifications
+class TokenSubscriber inherits Oracle::AQQueue {
+    private {
+        Queue events;
+    }
+
+    constructor(string queue, string type, string conn, Queue events) : Oracle::AQQueue(queue, type, conn) {
+        self.events = events;
+    }
+
+    nothing onAsyncMessage() {
+        events.push("message");
+    }
+}
+
+class AqNotifyTokenTest inherits QUnit::Test {
+    private {
+        #! the connection of the test user
+        *string connstr;
+        #! the connection of the test user, for setup
+        *Datasource ds;
+        #! why the queue could not be set up
+        *string setup_error;
+        #! true if the module has the debug hooks
+        bool have_hook;
+    }
+
+    #! the queue
+    const QueueName = "QORE_TOK_AQ_Q";
+    #! the queue table
+    const QueueTableName = "QORE_TOK_AQ_QT";
+    #! the message type
+    const TypeName = "QORE_TOK_AQ_MSG";
+
+    #! the longest a test waits for a callback; it is a guard against a hang, never an expected time
+    const CallbackTimeout = 120s;
+
+    constructor() : QUnit::Test("AqNotifyToken", "1.0") {
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE;
+        addTestCase("a notification finds its subscription by its token, and nothing once it is stopped",
+            \testStopped());
+        addTestCase("a notification for the token of a deleted queue is dropped", \testDeleted());
+        addTestCase("the notifying thread makes the callback when the callback thread cannot be used, and drops a "
+            "notification of a stopped subscription", \testNotifyingThread());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        have_hook = exists_function("dbg_aq_notify_tokens");
+        if (!connstr || !have_hook) {
+            return;
+        }
+        ds = new Datasource(connstr);
+        ds.open();
+        dropQueue();
+        try {
+            ds.exec("create or replace type " + TypeName + " as object (code number, text varchar2(100))");
+            ds.exec(sprintf("begin dbms_aqadm.create_queue_table(queue_table => '%s', queue_payload_type => '%s'); "
+                "end;", QueueTableName, TypeName));
+            ds.exec(sprintf("begin dbms_aqadm.create_queue(queue_name => '%s', queue_table => '%s'); "
+                "dbms_aqadm.start_queue(queue_name => '%s'); end;", QueueName, QueueTableName, QueueName));
+            ds.commit();
+        } catch (hash<ExceptionInfo> ex) {
+            ds.rollback();
+            setup_error = sprintf("the AQ queue cannot be created: %s: %s", ex.err,
+                (ex.desc =~ x/\b(ORA-[0-9]+)\b/)[0] ?? "no ORA code");
+        }
+    }
+
+    globalTearDown() {
+        if (ds) {
+            dropQueue();
+        }
+    }
+
+    #! drops the queue, its table and its type, if they exist
+    private dropQueue() {
+        try {
+            ds.exec(sprintf("begin dbms_aqadm.stop_queue(queue_name => '%s'); "
+                "dbms_aqadm.drop_queue(queue_name => '%s'); end;", QueueName, QueueName));
+        } catch (hash<ExceptionInfo> ex) {
+        }
+        try {
+            ds.exec(sprintf("begin dbms_aqadm.drop_queue_table(queue_table => '%s', force => true); end;",
+                QueueTableName));
+        } catch (hash<ExceptionInfo> ex) {
+        }
+        try {
+            ds.exec("drop type " + TypeName + " force");
+        } catch (hash<ExceptionInfo> ex) {
+        }
+        ds.commit();
+    }
+
+    #! skips the test case if there is no debug hook or no queue
+    private checkQueue() {
+        if (!have_hook) {
+            testSkip("the test needs a debug build of the module (%s)",
+                "Qore::Oracle::dbg_aq_notify_tokens() is missing");
+        }
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_ORACLE is not set");
+        }
+        if (setup_error) {
+            testSkip("%s", setup_error);
+        }
+    }
+
+    #! returns the token of the queue's active subscription, 0 if none
+    private static int token(AQQueue q) {
+        return call_function("Qore::Oracle::dbg_aq_subscription_token", q);
+    }
+
+    #! delivers a notification for each token as the Oracle client's notification thread does
+    private static list<string> notify(list<int> tokens) {
+        return call_function("Qore::Oracle::dbg_aq_notify_tokens", tokens);
+    }
+
+    #! makes the callback dispatcher refuse every callback (or accept them again), as if it could not queue them
+    private static failDispatch(bool fail) {
+        call_function("Qore::Oracle::dbg_aq_fail_dispatch", fail);
+    }
+
+    testStopped() {
+        checkQueue();
+        Queue events();
+        TokenSubscriber q(QueueName, TypeName, connstr, events);
+        on_exit delete q;
+
+        assertEq(0, token(q), "no token before the subscription is started");
+        q.startSubscription();
+        int t1 = token(q);
+        assertGt(0, t1, "the active subscription has a token");
+        assertEq(("queued",), notify((t1,)));
+        assertEq("message", events.get(CallbackTimeout));
+
+        q.stopSubscription();
+        assertEq(0, token(q), "a stopped subscription has no token");
+        # a late notification of the stopped subscription is dropped: nothing is queued, so no callback follows
+        assertEq(("dropped",), notify((t1,)));
+        assertEq(0, events.size());
+
+        # a new subscription of the queue has a new token; the old one still finds nothing
+        q.startSubscription();
+        int t2 = token(q);
+        assertGt(0, t2);
+        assertNeq(t1, t2, "a new subscription has a new token");
+        assertEq(("dropped", "queued"), notify((t1, t2)));
+        assertEq("message", events.get(CallbackTimeout));
+        q.stopSubscription();
+        assertEq(("dropped",), notify((t2,)));
+
+        # tokens that no subscription has are dropped, including 0
+        assertEq(("dropped", "dropped"), notify((0, t2 + 1000000)));
+        assertEq(0, events.size());
+    }
+
+    testDeleted() {
+        checkQueue();
+        Queue events();
+        int t;
+        {
+            TokenSubscriber q(QueueName, TypeName, connstr, events);
+            q.startSubscription();
+            t = token(q);
+            assertGt(0, t);
+            # the queue is deleted with its subscription active: its destructor stops the subscription, frees the
+            # dequeue object and closes the connection, and the private data is freed when the object is
+            delete q;
+        }
+        # a notification that the Oracle client delivers afterwards finds nothing
+        assertEq(("dropped",), notify((t,)));
+        assertEq(0, events.size());
+    }
+
+    testNotifyingThread() {
+        checkQueue();
+        Queue events();
+        TokenSubscriber q(QueueName, TypeName, connstr, events);
+        on_exit delete q;
+        q.startSubscription();
+        int t = token(q);
+
+        failDispatch(True);
+        on_exit failDispatch(False);
+        # the callback is made on the notifying thread before the hook returns
+        assertEq(("made",), notify((t,)));
+        assertEq(1, events.size());
+        assertEq("message", events.get());
+
+        q.stopSubscription();
+        assertEq(("dropped",), notify((t,)));
+        assertEq(0, events.size());
+    }
+}

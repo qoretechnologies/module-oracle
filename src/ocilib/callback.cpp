@@ -221,38 +221,6 @@ sb4 OCI_ProcOutBind
 }
 #endif
 /* --------------------------------------------------------------------------------------------- *
- * OCI_ProcNotifyMessages
- * --------------------------------------------------------------------------------------------- */
-
-ub4 OCI_ProcNotifyMessages
-(
-    void            *ctx,
-    OCISubscription *subscrhp,
-    void            *payload,
-    ub4              paylen,
-    void            *desc,
-    ub4              mode
-)
-{
-    OCI_Dequeue *dequeue = (OCI_Dequeue *) ctx;
-
-    // cannot use printd here as the thread is not registered with qore yet
-    //printf("OCI_ProcNotifyMessages() dequeue: %p callback: %p (valid thread: %s)\n", dequeue, dequeue->callback, is_valid_qore_thread() ? "true" : "false");
-
-    OCI_NOT_USED(paylen);
-    OCI_NOT_USED(payload);
-    OCI_NOT_USED(mode);
-    OCI_NOT_USED(subscrhp);
-    OCI_NOT_USED(desc);
-
-    OCI_CHECK(dequeue == NULL, OCI_SUCCESS);
-  
-    dequeue->callback(dequeue);
-    
-    return OCI_SUCCESS;
-}
-
-/* --------------------------------------------------------------------------------------------- *
  * OCI_ProcNotifyChanges
  * --------------------------------------------------------------------------------------------- */
 #if 0

@@ -1160,21 +1160,6 @@ typedef void (*POCI_NOTIFY)
 );
 
 /**
- * @var POCI_NOTIFY_AQ
- *
- * @brief
- * AQ notification callback prototype.
- *
- * @param dequeue - dequeue handle
- *
- */
-typedef void (*POCI_NOTIFY_AQ)
-(
-    OCI_Dequeue *dequeue
-);
-
-
-/**
  * @var POCI_TAF_HANDLER
  *
  * @brief

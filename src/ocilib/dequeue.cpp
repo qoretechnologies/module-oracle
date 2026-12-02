@@ -842,6 +842,7 @@ OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
     unsigned int    port,
     unsigned int    timeout,
     POCI_NOTIFY_AQ  callback,
+    void           *ctx,
     ExceptionSink* xsink
 )
 {
@@ -994,35 +995,32 @@ OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
 
     //printd(5, "OCI_DequeueSubscribe() set namespace res: %d\n", (int)res);
 
-    /* set context pointer to dequeue structure */
+    /* set the caller's context: an opaque value, not the dequeue structure, which can be freed while the client
+       delivers a notification (see POCI_NOTIFY_AQ) */
 
     OCI_CALL3Q
     (
         pOCILib, res, con->err,
 
         OCIAttrSet((dvoid *) dequeue->subhp, (ub4) OCI_HTYPE_SUBSCRIPTION,
-		   (dvoid *) dequeue, (ub4) 0,
+		   (dvoid *) ctx, (ub4) 0,
 		   (ub4) OCI_ATTR_SUBSCR_CTX, con->err),
 
 	xsink
     )
 
-    //printd(5, "OCI_DequeueSubscribe() set context to dequeue res: %d\n", (int)res);
-
-    /* internal callback handler */
+    /* the caller's callback, which the client calls directly */
 
     OCI_CALL3Q
     (
         pOCILib, res, con->err,
 
         OCIAttrSet((dvoid *) dequeue->subhp, (ub4) OCI_HTYPE_SUBSCRIPTION,
-		   (dvoid *) OCI_ProcNotifyMessages, (ub4) 0,
+		   (dvoid *) callback, (ub4) 0,
 		   (ub4) OCI_ATTR_SUBSCR_CALLBACK, con->err),
 
 	xsink
     )
-
-    //printd(5, "OCI_DequeueSubscribe() set internal callback handler res: %d\n", (int)res);
 
     /* set protocol  */
 
@@ -1056,9 +1054,6 @@ OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
 
     /* all attributes set, let's register the subscription ! */
 
-    /* set callback in anticipation of success */
-    dequeue->callback = callback;
-
     OCI_CALL3Q
     (
         pOCILib, res, con->err,
@@ -1070,14 +1065,8 @@ OCI_EXPORT boolean OCI_API  OCI_DequeueSubscribe
 
     //printd(5, "OCI_DequeueSubscribe() register subscription res: %d\n", (int)res);
 
-    /* set callback on success */
-
     if (!res)
     {
-        /* clear callback on failure */
-
-        dequeue->callback = 0;
-
         /* clear subscription on failure */
 
         OCI_DequeueUnsubscribe(pOCILib, dequeue, xsink);
@@ -1106,8 +1095,6 @@ OCI_EXPORT boolean OCI_API OCI_DequeueUnsubscribe
     OCI_CHECK_DATABASE_NOTIFY_ENABLED(pOCILib, FALSE, xsink);
 
     OCI_CHECK_PTR(pOCILib, OCI_IPC_DEQUEUE, dequeue, FALSE);
-
-    dequeue->callback = NULL;
 
     if (dequeue->subhp != NULL)
     {

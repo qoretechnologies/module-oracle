@@ -1,0 +1,64 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# When a program ends with exit() while an AQ subscription is active, libc's exit() destroys the module's static
+# objects, but neither the library's cleanup nor the module's delete function runs.  A notification that the Oracle
+# client's notification thread delivers then must neither use a static object that has been destroyed (the callback
+# dispatcher and the callback thread manager) nor start a thread that runs Qore code: it must be dropped
+# (qoretechnologies/qore#8289).
+#
+# The child process (aq-exit-notify-child.q) registers a subscription without a connection with the debug hook
+# Qore::Oracle::dbg_aq_notify_at_exit(), whose notification the module delivers from a static object that is
+# destroyed after the callback dispatcher, and ends with exit().  It needs a debug build of the module, and no
+# database.
+
+%modern
+%no-child-restrictions
+
+%requires QUnit
+
+%exec-class AqExitNotifyTest
+
+class AqExitNotifyTest inherits QUnit::Test {
+    constructor() : QUnit::Test("AqExitNotify", "1.0") {
+        addTestCase("notification at exit", \testNotifyAtExit());
+        addTestCase("normal end", \testNormalEnd());
+        set_return_value(main());
+    }
+
+    testNotifyAtExit() {
+        list<string> lines = runChild();
+        string out = lines.join("\n");
+        # the subscription was registered
+        *string token = (lines[0] ?? "") =~ x/^token: ([1-9][0-9]*)$/[0];
+        assertTrue(exists token, "the subscription was registered: " + out);
+        # then, while the process exited: the notification of the active subscription was dropped, as the process
+        # had begun to exit; the exit gate, which is destroyed before the object that delivered the notification, had
+        # closed the dispatcher (see AQExitGate); and no callback was made (it would have printed "AQ-EXIT-CALLBACK")
+        assertEq(("AQ-EXIT-NOTIFY: stopped", "AQ-EXIT-GATE: closed"), lines[1..], "the notification was dropped: "
+            + out);
+    }
+
+    testNormalEnd() {
+        # the module's delete function ends the subscription: no notification is delivered when the static objects
+        # are destroyed
+        list<string> lines = runChild("normal");
+        assertEq(1, lines.size(), "only the token was printed: " + lines.join("\n"));
+        assertRegex("^token: [1-9][0-9]*$", lines[0] ?? "");
+    }
+
+    #! runs the child and returns its non-empty output lines; skips the test if the module is not a debug build
+    private list<string> runChild(*string arg) {
+        # the child is run with the qore binary, never with this test's own executable
+        string cmd = sprintf("%s --enable-debug '%s/aq-exit-notify-child.q'%s 2>&1", ENV.QORE_BINARY ?? "qore",
+            get_script_dir(), arg ? " " + arg : "");
+        int rc;
+        string out = backquote(cmd, \rc);
+        if (out =~ /^SKIP$/m) {
+            testSkip("the test needs a debug build of the module");
+        }
+        assertEq(0, rc, "the child ended with status 0: " + out);
+        return select out.split("\n"), $1;
+    }
+}

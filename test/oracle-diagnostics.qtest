@@ -1,0 +1,183 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  oracle-diagnostics.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Tests the diagnostics that only the driver's native code reaches (qore#7031), without an Oracle server:
+    - the handling of an OCI_INVALID_HANDLE status (and the other statuses that need no connection) by checkerr(),
+      with a real status of the Oracle client for a call with a null handle;
+    - the warning events that clearWarnings() raises for the diagnostic records of an OCI error handle: a real record
+      of the Oracle client on an error handle without a connection, and records given by the test, with the
+      connection's values masked.
+
+    The debug hooks (Qore::Oracle::dbg_oci_*) need a debug build of the module; the cases are skipped otherwise.  The
+    connection values are obviously fake ones; no connection is made.
+*/
+
+%modern
+%no-child-restrictions
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires oracle
+
+%exec-class OracleDiagnosticsTest
+
+class OracleDiagnosticsTest inherits QUnit::Test {
+    public {
+        #! fake connection values: they are masked in the warnings
+        const Conn = {
+            "user": "u_FAKEUSER1",
+            "pass": "p4ssFAKE99",
+            "db": "d_FAKEDB2",
+            "host": "h-fake3.invalid",
+            "port": 1599,
+        };
+
+        #! matches any of the fake values (in any case, as the server shows unquoted names in upper case)
+        const SecretRx = "(?i)FAKEUSER1|p4ssFAKE99|FAKEDB2|h-fake3";
+
+        # OCI statuses (oci.h)
+        const OCI_SUCCESS = 0;
+        const OCI_SUCCESS_WITH_INFO = 1;
+        const OCI_NEED_DATA = 99;
+        const OCI_NO_DATA = 100;
+        const OCI_ERROR = -1;
+        const OCI_INVALID_HANDLE = -2;
+        const OCI_STILL_EXECUTING = -3123;
+        const OCI_CONTINUE = -24200;
+    }
+
+    constructor() : QUnit::Test("oracle native diagnostics", "1.0", \ARGV) {
+        addTestCase("checkerr(): OCI_INVALID_HANDLE from the Oracle client", \invalidHandle());
+        addTestCase("checkerr(): the statuses that need no connection", \statuses());
+        addTestCase("clearWarnings(): a diagnostic record of the Oracle client", \clientWarning());
+        addTestCase("clearWarnings(): every record, in order, masked", \recordWarnings());
+        set_return_value(main());
+    }
+
+    #! skips the test case if the module is not a debug build, which has the debug hooks
+    private checkHooks() {
+        if (!exists_function("dbg_oci_check_status")) {
+            testSkip("the test needs a debug build of the module");
+        }
+    }
+
+    #! calls a debug hook of the module
+    private static auto callHook(string name, ...) {
+        return call_function_args("Qore::Oracle::" + name, argv);
+    }
+
+    #! returns the exception that the debug hook raises; fails if it raises none
+    private static hash<ExceptionInfo> hookException(string name, ...) {
+        try {
+            call_function_args("Qore::Oracle::" + name, argv);
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
+        }
+        throw "TEST-ERROR", sprintf("%s() raised no exception", name);
+    }
+
+    invalidHandle() {
+        checkHooks();
+        # the Oracle client's own status for a call with a null handle, handled as checkerr() handles it
+        hash<ExceptionInfo> ex = hookException("dbg_oci_invalid_handle", "QoreOracleConnection::test()");
+        assertEq("DBI:ORACLE:OCI-INVALID-HANDLE", ex.err);
+        assertEq("QoreOracleConnection::test(): an invalid OCI handle was used", ex.desc);
+        assertEq(NOTHING, ex.arg);
+
+        # without the name of the operation
+        ex = hookException("dbg_oci_invalid_handle");
+        assertEq("DBI:ORACLE:OCI-INVALID-HANDLE", ex.err);
+        assertEq("an invalid OCI handle was used", ex.desc);
+    }
+
+    statuses() {
+        checkHooks();
+        assertEq(0, callHook("dbg_oci_check_status", OCI_SUCCESS));
+
+        hash<string, list<string>> expected = {
+            string(OCI_INVALID_HANDLE): ("DBI:ORACLE:OCI-INVALID-HANDLE", "op: an invalid OCI handle was used"),
+            string(OCI_NEED_DATA): ("DBI:ORACLE:OCI-NEED-DATA", "Oracle OCI error"),
+            string(OCI_NO_DATA): ("DBI:ORACLE:OCI-NODATA", "Oracle OCI error"),
+            string(OCI_STILL_EXECUTING): ("DBI:ORACLE:OCI-STILL-EXECUTING", "Oracle OCI error"),
+            string(OCI_CONTINUE): ("DBI:ORACLE:OCI-CONTINUE", "Oracle OCI error"),
+            "12345": ("DBI:ORACLE:UNKNOWN-ERROR", "unknown OCI error code 12345"),
+        };
+        foreach hash<auto> i in (expected.pairIterator()) {
+            hash<ExceptionInfo> ex = hookException("dbg_oci_check_status", i.key.toInt(), "op");
+            assertEq(i.value[0], ex.err, "status " + i.key);
+            assertEq(i.value[1], ex.desc, "status " + i.key);
+        }
+
+        # negative: OCI_ERROR and OCI_SUCCESS_WITH_INFO need the error handle of a connection
+        foreach int status in (OCI_ERROR, OCI_SUCCESS_WITH_INFO) {
+            hash<ExceptionInfo> ex = hookException("dbg_oci_check_status", status);
+            assertEq("ORACLE-DEBUG-ERROR", ex.err, "status " + status);
+        }
+    }
+
+    clientWarning() {
+        checkHooks();
+        # the Oracle client's message repeats the invalid input, here the user name
+        list<hash<auto>> events = callHook("dbg_oci_client_warnings", Conn, Conn.user);
+        assertEq(1, events.size());
+        hash<auto> ev = events[0];
+        assertEq(("warning", "desc"), keys ev);
+        assertEq("ORACLE-WARNING", ev.warning);
+        # the code and the problem are kept, the value is masked
+        assertRegex("^OCI-22062: invalid input string \\[\\*\\*\\*\\*\\]", ev.desc);
+        assertNRegex(SecretRx, ev.desc, "the user name is masked");
+        # the trailing newline of the client's message is removed
+        assertNRegex("\n$", ev.desc);
+
+        # the password, which the client also repeats, is masked as well
+        events = callHook("dbg_oci_client_warnings", Conn, Conn.pass);
+        assertEq(1, events.size());
+        assertRegex("^OCI-22062: invalid input string \\[\\*\\*\\*\\*\\]", events[0].desc);
+        assertNRegex(SecretRx, events[0].desc, "the password is masked");
+
+        # input that is no connection value is kept
+        events = callHook("dbg_oci_client_warnings", Conn, "notanumber");
+        assertRegex("^OCI-22062: invalid input string \\[notanumber\\]", events[0].desc);
+    }
+
+    recordWarnings() {
+        checkHooks();
+        # no records: no events
+        assertEq((), callHook("dbg_oci_warnings", Conn, ()));
+
+        list<hash<auto>> records = (
+            {"code": 28002, "text": "ORA-28002: the password will expire within 7 days\n"},
+            {"code": 942, "text": "ORA-00942: table or view \"U_FAKEUSER1\".\"T\" does not exist\n\n"},
+            {"code": 12514, "text": "ORA-12514: Cannot connect to database. Service d_FAKEDB2 is not registered "
+                "with the listener at host h-fake3.invalid port 1599."},
+            {"code": 0, "text": "repeated: p4ssFAKE99 and h-fake3.invalid:1599"},
+        );
+        list<hash<auto>> events = callHook("dbg_oci_warnings", Conn, records);
+        assertEq(4, events.size());
+        foreach hash<auto> ev in (events) {
+            assertEq("ORACLE-WARNING", ev.warning);
+            assertNRegex(SecretRx, ev.desc, sprintf("event %d is masked", $#));
+            assertNRegex("\n$", ev.desc, sprintf("event %d has no trailing newline", $#));
+        }
+        # in the order of the records, each with its own text
+        assertEq("ORA-28002: the password will expire within 7 days", events[0].desc);
+        assertEq("ORA-00942: table or view \"****\".\"T\" does not exist", events[1].desc);
+        assertEq("ORA-12514: Cannot connect to database. Service **** is not registered with the listener at host "
+            "**** port 1599.", events[2].desc);
+        assertEq("repeated: **** and ****", events[3].desc);
+
+        # a record as long as the largest message of the client is read whole; a longer one is cut to it
+        string long_text = strmul("x", 3071);
+        events = callHook("dbg_oci_warnings", Conn, ({"code": 1, "text": long_text},
+            {"code": 2, "text": long_text + "yyy"}));
+        assertEq(2, events.size());
+        assertEq(long_text, events[0].desc);
+        assertEq(long_text, events[1].desc);
+
+        # negative: a record must be a hash with a string "text" key
+        hash<ExceptionInfo> ex = hookException("dbg_oci_warnings", Conn, ({"code": 1},));
+        assertEq("ORACLE-DEBUG-ERROR", ex.err);
+    }
+}
