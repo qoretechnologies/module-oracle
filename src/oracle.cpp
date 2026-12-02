@@ -87,6 +87,21 @@ DLLLOCAL QoreValue aq_dbg_subscription_token(const QoreListNode* args, RuntimeCo
 //! \c "made" or \c "stopped"; see AQQueuePriv::notify()); DEBUG builds only
 DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 
+//! Qore::Oracle::dbg_oci_check_status(int status, *string who): handles an OCI status as checkerr() does for the
+//! statuses that need no connection (QoreOracleConnection::checkStatus()), and returns its result; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_oci_check_status(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_oci_invalid_handle(*string who): makes an Oracle client call with a null handle, handles its
+//! status as checkerr() does (raising DBI:ORACLE:OCI-INVALID-HANDLE), and returns the status; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_oci_invalid_handle(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_oci_warnings(hash conn, list records): returns the warning events that clearWarnings() raises
+//! for the given diagnostic records (hashes with "code" and "text" keys) with the values of the datasource hash
+//! masked; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_oci_warnings(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+//! Qore::Oracle::dbg_oci_client_warnings(hash conn, string input): makes the Oracle client report an invalid number
+//! for the input (OCI-22062, whose message repeats the input) on an error handle without a connection, and returns
+//! the warning events that clearWarnings() raises for its diagnostic records; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_oci_client_warnings(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+
 //! Qore::Oracle::dbg_native_thread_id(): returns an identifier of the calling OS thread, which, unlike the Qore
 //! thread ID, does not change when a thread that Qore did not start registers with Qore again; DEBUG builds only
 static QoreValue ora_dbg_native_thread_id(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
@@ -609,6 +624,15 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
       bigIntTypeInfo, 0);
    OraNS.addBuiltinVariant("dbg_aq_notify", aq_dbg_notify, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
       bigIntTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "queues");
+   OraNS.addBuiltinVariant("dbg_oci_check_status", ora_dbg_oci_check_status, QCF_NO_FLAGS, QDOM_DATABASE,
+      bigIntTypeInfo, 2, bigIntTypeInfo, QORE_PARAM_NO_ARG, "status", stringOrNothingTypeInfo, QORE_PARAM_NO_ARG,
+      "who");
+   OraNS.addBuiltinVariant("dbg_oci_invalid_handle", ora_dbg_oci_invalid_handle, QCF_NO_FLAGS, QDOM_DATABASE,
+      bigIntTypeInfo, 1, stringOrNothingTypeInfo, QORE_PARAM_NO_ARG, "who");
+   OraNS.addBuiltinVariant("dbg_oci_warnings", ora_dbg_oci_warnings, QCF_NO_FLAGS, QDOM_DATABASE,
+      listTypeInfo, 2, hashTypeInfo, QORE_PARAM_NO_ARG, "conn", listTypeInfo, QORE_PARAM_NO_ARG, "records");
+   OraNS.addBuiltinVariant("dbg_oci_client_warnings", ora_dbg_oci_client_warnings, QCF_NO_FLAGS, QDOM_DATABASE,
+      listTypeInfo, 2, hashTypeInfo, QORE_PARAM_NO_ARG, "conn", stringTypeInfo, QORE_PARAM_NO_ARG, "input");
    OraNS.addBuiltinVariant("dbg_aq_subscription_token", aq_dbg_subscription_token, QCF_NO_FLAGS, QDOM_THREAD_INFO,
       bigIntTypeInfo, 1, QC_AQQUEUE->getTypeInfo(), QORE_PARAM_NO_ARG, "queue");
    OraNS.addBuiltinVariant("dbg_aq_notify_tokens", aq_dbg_notify_tokens, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,

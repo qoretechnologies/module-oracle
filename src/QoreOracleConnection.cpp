@@ -603,12 +603,25 @@ int QoreOracleConnection::checkerr(sword status, const char* query_name, Excepti
             break;
         }
 
+        default:
+            return checkStatus(status, query_name, xsink);
+    }
+    return -1;
+}
+
+int QoreOracleConnection::checkStatus(sword status, const char* query_name, ExceptionSink* xsink) {
+    // the descriptions do not name the connection's values (user name, password, database)
+    assert(status != OCI_ERROR && status != OCI_SUCCESS_WITH_INFO);
+    switch (status) {
+        case OCI_SUCCESS:
+            return 0;
+
         case OCI_INVALID_HANDLE:
-            // the message does not name the connection's values (user name, password, database)
-            if (query_name)
+            if (query_name) {
                 xsink->raiseException("DBI:ORACLE:OCI-INVALID-HANDLE", "%s: an invalid OCI handle was used", query_name);
-            else
+            } else {
                 xsink->raiseException("DBI:ORACLE:OCI-INVALID-HANDLE", "an invalid OCI handle was used");
+            }
             break;
 
         case OCI_NEED_DATA:
@@ -1280,3 +1293,121 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 #endif
     return 0;
 }
+
+#ifdef DEBUG
+// the values that the debug hooks below mask, from a hash with the keys of a datasource: "user", "pass", "db", "host"
+// and "port"
+static qore_oracle_redact::secret_list_t ora_dbg_secrets(const QoreHashNode* h) {
+    auto str = [h] (const char* key) -> const char* {
+        QoreValue v = h->getKeyValue(key);
+        return v.getType() == NT_STRING ? v.get<const QoreStringNode>()->c_str() : nullptr;
+    };
+    return qore_oracle_redact::get_secrets(str("user"), str("pass"), str("db"), nullptr, str("host"),
+        (int)h->getKeyValue("port").getAsBigInt());
+}
+
+// the warning events that clearWarnings() raises for the records that get() reads, with the keys that doWarning() sets
+template <typename Get>
+static QoreListNode* ora_dbg_warning_events(Get&& get, const qore_oracle_redact::secret_list_t& secrets,
+        ExceptionSink* xsink) {
+    ReferenceHolder<QoreListNode> rv(new QoreListNode(hashTypeInfo), xsink);
+    QoreOracleConnection::readDiagnostics(get, secrets, [&rv, xsink] (int code, const std::string& desc) {
+        QoreHashNode* h = new QoreHashNode(autoTypeInfo);
+        QoreOracleConnection::setWarningEvent(h, "ORACLE-WARNING", desc.c_str());
+        rv->push(h, xsink);
+    });
+    return rv.release();
+}
+
+DLLLOCAL QoreValue ora_dbg_oci_check_status(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    int64 status = get_param_value(args, 0).getAsBigInt();
+    if (status == OCI_ERROR || status == OCI_SUCCESS_WITH_INFO) {
+        xsink->raiseException("ORACLE-DEBUG-ERROR", "status %lld needs the error handle of a connection",
+            (long long)status);
+        return QoreValue();
+    }
+    QoreValue who = get_param_value(args, 1);
+    return static_cast<int64>(QoreOracleConnection::checkStatus((sword)status,
+        who.getType() == NT_STRING ? who.get<const QoreStringNode>()->c_str() : nullptr, xsink));
+}
+
+DLLLOCAL QoreValue ora_dbg_oci_invalid_handle(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    // the Oracle client's own status for a call with a null handle; no environment is needed
+    ub4 value = 0;
+    sword status = OCIAttrSet(nullptr, OCI_HTYPE_SESSION, &value, 0, OCI_ATTR_USERNAME, nullptr);
+    QoreValue who = get_param_value(args, 0);
+    QoreOracleConnection::checkStatus(status,
+        who.getType() == NT_STRING ? who.get<const QoreStringNode>()->c_str() : nullptr, xsink);
+    return static_cast<int64>(status);
+}
+
+namespace {
+// a diagnostic record given to ora_dbg_oci_warnings()
+struct OraDbgRecord {
+    sb4 code;
+    std::string text;
+};
+}
+
+DLLLOCAL QoreValue ora_dbg_oci_warnings(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    const QoreHashNode* conn = get_param_value(args, 0).get<const QoreHashNode>();
+    const QoreListNode* l = get_param_value(args, 1).get<const QoreListNode>();
+    std::vector<OraDbgRecord> records;
+    ConstListIterator i(l);
+    while (i.next()) {
+        QoreValue v = i.getValue();
+        const QoreHashNode* h = v.getType() == NT_HASH ? v.get<const QoreHashNode>() : nullptr;
+        if (!h || h->getKeyValue("text").getType() != NT_STRING) {
+            xsink->raiseException("ORACLE-DEBUG-ERROR", "record %d is not a hash with a string \"text\" key",
+                (int)i.index());
+            return QoreValue();
+        }
+        records.push_back(OraDbgRecord{(sb4)h->getKeyValue("code").getAsBigInt(),
+            h->getKeyValue("text").get<const QoreStringNode>()->c_str()});
+    }
+    // the records are read as OCIErrorGet() reads them: copied into the buffer, cut to its size and terminated
+    return ora_dbg_warning_events([&records] (ub4 ix, sb4* code, text* buf, ub4 size) -> sword {
+        if (!ix || ix > records.size()) {
+            return OCI_NO_DATA;
+        }
+        const OraDbgRecord& r = records[ix - 1];
+        *code = r.code;
+        size_t len = std::min(r.text.size(), (size_t)size - 1);
+        memcpy(buf, r.text.c_str(), len);
+        buf[len] = 0;
+        return OCI_SUCCESS;
+    }, ora_dbg_secrets(conn), xsink);
+}
+
+DLLLOCAL QoreValue ora_dbg_oci_client_warnings(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    const QoreHashNode* conn = get_param_value(args, 0).get<const QoreHashNode>();
+    const QoreStringNode* input = get_param_value(args, 1).get<const QoreStringNode>();
+
+    // an environment and an error handle of the Oracle client, without a connection
+    QoreOracleEnvironment env;
+    if (env.init()) {
+        xsink->raiseException("ORACLE-DEBUG-ERROR", "cannot create an Oracle client environment");
+        return QoreValue();
+    }
+    OCIError* errhp = nullptr;
+    if (OCIHandleAlloc(*env, (dvoid**)&errhp, OCI_HTYPE_ERROR, 0, 0) != OCI_SUCCESS) {
+        xsink->raiseException("ORACLE-DEBUG-ERROR", "cannot allocate an Oracle client error handle");
+        return QoreValue();
+    }
+    ON_BLOCK_EXIT(OCIHandleFree, errhp, OCI_HTYPE_ERROR);
+
+    // a real diagnostic record of the client, whose message repeats the input: "OCI-22062: invalid input string
+    // [<input>]"
+    OCINumber number;
+    sword status = OCINumberFromText(errhp, (const oratext*)input->c_str(), (ub4)input->size(), (const oratext*)"9",
+        1, nullptr, 0, &number);
+    if (status != OCI_ERROR) {
+        xsink->raiseException("ORACLE-DEBUG-ERROR", "the Oracle client accepted the input as a number (status %d)",
+            (int)status);
+        return QoreValue();
+    }
+    return ora_dbg_warning_events([errhp] (ub4 ix, sb4* code, text* buf, ub4 size) -> sword {
+        return OCIErrorGet(errhp, ix, (text*)nullptr, code, buf, size, OCI_HTYPE_ERROR);
+    }, ora_dbg_secrets(conn), xsink);
+}
+#endif
