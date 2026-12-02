@@ -36,11 +36,13 @@ class AqExitNotifyTest inherits QUnit::Test {
             testSkip("the test needs a debug build of the module");
         }
         assertEq(0, rc, "the child ended with exit(0): " + out);
-        assertRegex("^token: [1-9][0-9]*$", out, "the subscription was registered: " + out);
-        # the notification found the active subscription and was refused by the dispatcher, which was closed when the
-        # process began to exit
-        assertRegex("^AQ-EXIT-NOTIFY: stopped$", out, "the notification was dropped: " + out);
-        # no callback was made while the process exited
-        assertNRegex("AQ-EXIT-CALLBACK", out, "no callback was made: " + out);
+        list<string> lines = select out.split("\n"), $1;
+        # the subscription was registered
+        *string token = (lines[0] ?? "") =~ x/^token: ([1-9][0-9]*)$/[0];
+        assertTrue(exists token, "the subscription was registered: " + out);
+        # then, while the process exited: the notification found the active subscription and was refused by the
+        # dispatcher, which was closed when the process began to exit; and no callback was made (it would have printed
+        # "AQ-EXIT-CALLBACK")
+        assertEq(("AQ-EXIT-NOTIFY: stopped",), lines[1..], "the notification was dropped: " + out);
     }
 }
