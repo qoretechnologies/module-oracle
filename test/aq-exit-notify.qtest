@@ -33,10 +33,9 @@ class AqExitNotifyTest inherits QUnit::Test {
         # the subscription was registered
         *string token = (lines[0] ?? "") =~ x/^token: ([1-9][0-9]*)$/[0];
         assertTrue(exists token, "the subscription was registered: " + out);
-        # then, while the process exited: the notification found the active subscription and was refused by the
-        # dispatcher, which was closed when the process began to exit; the exit gate, which is destroyed before the
-        # object that delivered the notification, had closed the dispatcher (see AQExitGate); and no callback was made
-        # (it would have printed "AQ-EXIT-CALLBACK")
+        # then, while the process exited: the notification of the active subscription was dropped, as the process
+        # had begun to exit; the exit gate, which is destroyed before the object that delivered the notification, had
+        # closed the dispatcher (see AQExitGate); and no callback was made (it would have printed "AQ-EXIT-CALLBACK")
         assertEq(("AQ-EXIT-NOTIFY: stopped", "AQ-EXIT-GATE: closed"), lines[1..], "the notification was dropped: "
             + out);
     }
