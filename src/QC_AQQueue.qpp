@@ -315,6 +315,13 @@ public:
                // subscriptions must not find the thread-local data of another subscription's callback (see
                // AQCallbackDispatcher)
                QoreForeignThreadHelper qfth;
+               // no subscription is checked once the process exits, also in a round that has started: a check runs
+               // Qore code and Oracle client calls; the flag is read after the thread was registered, as %Qore's
+               // exit() sets it before it counts the threads; the references of the rest are left, as releasing one
+               // can free Qore state (see AQExitGate)
+               if (q_libqore_exiting()) {
+                  break;
+               }
 #ifdef DEBUG
                o->checkSubscription(requested);
 #else
@@ -651,6 +658,11 @@ private:
          // before the lock is taken again): the thread-local data that the callback leaves is destroyed then, and the
          // next callback, which can run code of the same Program for another subscription, starts without it
          QoreForeignThreadHelper qfth;
+         // read again after the thread was registered, as %Qore's exit() sets the flag before it counts the threads:
+         // the callback is not made, and its references are left (see closeForExit())
+         if (q_libqore_exiting()) {
+            continue;
+         }
          if (cb.kind == Kind::AsyncMessage) {
             cb.priv->deliverAsyncMessage(cb.obj, cb.subscription);
             cb.obj->tDeref();
@@ -1578,12 +1590,21 @@ AQQueuePriv::NotifyResult AQQueuePriv::notify(uintptr_t token) {
          priv->deref();
          return NotifyResult::Dropped;
       }
+      bool exiting;
       {
          QoreForeignThreadHelper qfth(aqCallbackThreadManager.getTid());
-         priv->deliverAsyncMessage(obj, subscription);
-         obj->tDeref();
+         // read again after the thread was registered, as %Qore's exit() sets the flag before it counts the threads:
+         // the callback is not made, and the references are left
+         exiting = q_libqore_exiting();
+         if (!exiting) {
+            priv->deliverAsyncMessage(obj, subscription);
+            obj->tDeref();
+         }
       }
       aqCallbackThreadManager.dec();
+      if (exiting) {
+         return NotifyResult::Stopped;
+      }
       priv->deref();
    }
    return rv;
