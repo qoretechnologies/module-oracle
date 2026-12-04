@@ -135,6 +135,11 @@ public class ConnectRedirectTest inherits QUnit::Test {
         if (uncontrolled_apis) {
             sm.setUncontrolledApiPolicy(True);
         }
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        # allow raw datasources (qore#8320, qore#8455): the sandboxed code chooses the connection target, which the
+        # destination check is tested on
+        sm.setRawDatasourcePolicy(True);
+%endif
         p.setSandboxManager(sm);
         return p.callFunction("try_open", {
             "type": "oracle",

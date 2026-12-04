@@ -278,6 +278,10 @@ auto sub run(code c, ...) {
         SandboxManager sm();
         sm.setFilesystemDefaultPolicy(False);
         sm.setNetworkDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        # allow raw datasources (qore#8320, qore#8455): the sandboxed code creates its queues and their datasources
+        sm.setRawDatasourcePolicy(True);
+%endif
         p.setSandboxManager(sm);
         return p;
     }
