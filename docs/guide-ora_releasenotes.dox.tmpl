@@ -5,6 +5,9 @@
     @tableofcontents
 
     @section oracle3_4_1 oracle Driver Version 3.4.1
+    - the driver declares that none of its options chooses the connection target, so code in a sandbox that only
+      sets an option of a datasource that other code configured does not choose the connection (see @ref ora_sandbox_connections_options)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8346">issue 8346</a>)
     - <b>Security</b>: the driver's exceptions no longer show the connection's user name, password, database name or
       host: the driver's own error descriptions no longer start with <tt>user\@db</tt>, and the user name, password,
       database and host values (including the service, SID, instance and host names of an Easy Connect string, a
