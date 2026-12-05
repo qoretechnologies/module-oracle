@@ -175,6 +175,12 @@ DBIDriver* DBID_ORACLE = nullptr;
 static int dbi_oracle_caps = (
    DBI_CAP_TRANSACTION_MANAGEMENT
    |DBI_CAP_STORED_PROCEDURES
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+   // the driver declares the options that choose the connection target: none of its options does, so the setters of
+   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // (qore#8346)
+   | DBI_CAP_DESTINATION_OPTIONS
+#endif
    |DBI_CAP_CHARSET_SUPPORT
    |DBI_CAP_LOB_SUPPORT
    |DBI_CAP_BIND_BY_VALUE
@@ -705,12 +711,22 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
    methods.add(QDBI_METHOD_GET_CONNECT_TARGETS, qore_oracle_targets::get_connect_targets);
 #endif
 
-   methods.registerOption(DBI_OPT_NUMBER_OPT, "when set, number values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
-   methods.registerOption(DBI_OPT_NUMBER_STRING, "when set, number values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
-   methods.registerOption(DBI_OPT_NUMBER_NUMERIC, "when set, number values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
-   methods.registerOption(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
+   // the options choose nothing (no connection target, no credential): with a Qore library that has destination
+   // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
+   // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
+   auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+       methods.registerOption(name, desc, type, 0);
+#else
+       methods.registerOption(name, desc, type);
+#endif
+   };
+   register_plain_option(DBI_OPT_NUMBER_OPT, "when set, number values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
+   register_plain_option(DBI_OPT_NUMBER_STRING, "when set, number values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
+   register_plain_option(DBI_OPT_NUMBER_NUMERIC, "when set, number values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
+   register_plain_option(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
 
-   methods.registerOption(ORACLE_OPT_RECV_TIMEOUT, "the Oracle Net receive timeout of the connection in milliseconds: a call that waits longer than this for data from the server ends with ORA-12609, and the connection is closed; 0 (the default) means no timeout; see the oracle_cancellation section of the driver documentation", bigIntTypeInfo);
+   register_plain_option(ORACLE_OPT_RECV_TIMEOUT, "the Oracle Net receive timeout of the connection in milliseconds: a call that waits longer than this for data from the server ends with ORA-12609, and the connection is closed; 0 (the default) means no timeout; see the oracle_cancellation section of the driver documentation", bigIntTypeInfo);
 
    DBID_ORACLE = DBI.registerDriver("oracle", methods, dbi_oracle_caps);
 
