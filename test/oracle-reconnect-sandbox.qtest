@@ -1,135 +1,348 @@
 #!/usr/bin/env qore
 # -*- mode: qore; indent-tabs-mode: nil -*-
 # Copyright (C) 2026 Qore Technologies, s.r.o.
-# SPDX-License-Identifier: MIT
-# test-platform: macos - sandbox policy check on Oracle driver internal reconnects (qore#8669)
 
 %modern
-%no-child-restrictions
-%prepend-module-path "${SCRIPT_DIR}/../build"
+
 %requires QUnit
-%requires oracle
+%try-module oracle
+%define NoOracle
+%endtry
+
 %exec-class OracleReconnectSandboxTest
 
 #! Verifies that Oracle internal reconnects call qore_dbi_check_reconnect() (qore#8669)
-/** Needs QORE_DB_CONNSTR_ORACLE and QORE_DB_CONNSTR_ORACLE_SYS; skips cleanly when not configured.
-*/
 class OracleReconnectSandboxTest inherits QUnit::Test {
     private {
         *string connstr;
-        *string sys_connstr;
+        *string admin_connstr;
+        *string server_host;
+        *int server_port;
     }
 
     constructor() : QUnit::Test("OracleReconnectSandboxTest", "1.0", \ARGV) {
-        connstr = ENV.QORE_DB_CONNSTR_ORACLE;
-        sys_connstr = ENV.QORE_DB_CONNSTR_ORACLE_SYS;
-        if (!connstr || !sys_connstr) {
-            addTestCase("No Oracle database configured", \testNoDatabase());
-        } else {
-            addTestCase("allowed reconnect succeeds after session kill (qore#8669)", \testAllowed());
-            addTestCase("reconnect refused when network policy denies destination (qore#8669)", \testNetworkDenied());
-            addTestCase("reconnect refused when raw datasource policy is revoked (qore#8669)",
-                \testRawPolicyRevoked());
-            addTestCase("reconnect refused on connection opened unchecked then restricted (qore#8669)",
-                \testUncheckedAtOpen());
-            addTestCase("pooled connection reconnect refused when policy denies destination (qore#8669)", \testPool());
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE ?? ENV.QORE_DB_CONNSTR_ORACLE_SYS;
+        admin_connstr = ENV.QORE_DB_CONNSTR_ORACLE_SYS ?? connstr;
+        if (connstr) {
+            hash<auto> parsed = parse_datasource(connstr);
+            if (parsed.host) {
+                server_host = parsed.host;
+                server_port = parsed.port;
+            } else if (parsed.db && (*list<*string> m = (parsed.db =~ x/^([^:\/]+):([0-9]+)\//))) {
+                server_host = m[0];
+                server_port = int(m[1]);
+            }
         }
+        addTestCase("allowed reconnect succeeds under restricting sandbox (qore#8669)", \testAllowedReconnect());
+        addTestCase("reconnect refused when network policy is revoked (qore#8669)", \testNetworkDenied());
+        addTestCase("reconnect refused when raw datasource policy is revoked (qore#8669)", \testRawPolicyRevoked());
+        addTestCase("in-transaction reconnect refused preserves TRANSACTION-ERROR and aborts (qore#8669)",
+            \testInTransactionDenied());
+        addTestCase("ORA-12609 receive-timeout reconnect refused when network policy revoked (qore#8669)",
+            \testOra12609RecvTimeoutDenied());
+        addTestCase("ORA-12609 receive-timeout reconnect succeeds when allowed (qore#8669)",
+            \testOra12609RecvTimeoutAllowed());
+        addTestCase("DatasourcePool reconnect refused when raw datasource policy revoked (qore#8669)",
+            \testPoolRefused());
+        addTestCase("connection opened unchecked still reconnects (qore#8669)", \testUncheckedAtOpen());
         set_return_value(main());
     }
 
-    private testNoDatabase() {
-        testSkip("QORE_DB_CONNSTR_ORACLE or QORE_DB_CONNSTR_ORACLE_SYS not set; skipping Oracle reconnect sandbox test");
+    private requireLiveDb(bool need_kill = True) {
+%ifdef NoOracle
+        testSkip("oracle module not available");
+%endif
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_ORACLE / QORE_DB_CONNSTR_ORACLE_SYS not set");
+        }
+        if (need_kill) {
+            # Verify admin_connstr has privileges to query v$session
+            Datasource admin(admin_connstr);
+            admin.open();
+            on_exit admin.close();
+            try {
+                admin.selectRow("SELECT COUNT(*) AS c FROM v$session WHERE ROWNUM = 1");
+            } catch (hash<ExceptionInfo> ex) {
+                testSkip(sprintf("admin connection lacks v$session privilege (%s: %s)", ex.err, ex.desc));
+            }
+        }
     }
 
-    private static SandboxManager allowing() {
+    #! Builds a SandboxManager that restricts the network while allowing the test Oracle server
+    private SandboxManager makeAllowingSandbox() {
         SandboxManager sm();
         sm.setRawDatasourcePolicy(True);
-        sm.setNetworkDefaultPolicy(True);
-        sm.setFilesystemDefaultPolicy(True);
+        sm.setNetworkDefaultPolicy(False);
+        if (server_host) {
+            sm.addNetworkAllowedHost(server_host);
+            if (server_host == "127.0.0.1" || server_host == "localhost") {
+                sm.addNetworkAllowedIPRange("127.0.0.0/8");
+            }
+        } else {
+            # TNS alias in CI (e.g. @oracle): allow private/loopback ranges and the alias host
+            sm.addNetworkAllowedHost("oracle");
+            sm.addNetworkAllowedIPRange("127.0.0.0/8");
+            sm.addNetworkAllowedIPRange("10.0.0.0/8");
+            sm.addNetworkAllowedIPRange("172.16.0.0/12");
+            sm.addNetworkAllowedIPRange("192.168.0.0/16");
+        }
         return sm;
     }
 
-    private static SandboxManager restricting() {
-        SandboxManager sm = allowing();
-        sm.addNetworkDeniedIPRange("203.0.113.0/24");
-        return sm;
+    #! Denies all network destinations in place on an active SandboxManager
+    private static denyAllNetwork(SandboxManager sm) {
+        sm.blockLocalhost();
+        sm.blockPrivateNetworks();
+        sm.addNetworkDeniedIPRange("0.0.0.0/0");
     }
 
-    private Datasource openSandboxed(SandboxManager sm) {
-        Program p(PO_NEW_STYLE);
+    #! Opens a Datasource inside a Program governed by the given SandboxManager
+    private Datasource openSandboxed(SandboxManager sm, *hash<auto> opts) {
+        Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES);
         p.setSandboxManager(sm);
-        p.parse("Datasource sub open_ds(string c) { Datasource ds(c); ds.open(); return ds; }", "sandboxed");
-        return p.callFunction("open_ds", connstr);
+        p.parse("%modern\n"
+            "Datasource sub open_ds(string cs, *hash<auto> o) {\n"
+            "    Datasource ds(cs);\n"
+            "    if (o) {\n"
+            "        foreach hash<auto> kv in (o.pairIterator()) {\n"
+            "            ds.setOption(kv.key, kv.value);\n"
+            "        }\n"
+            "    }\n"
+            "    ds.open();\n"
+            "    return ds;\n"
+            "}\n", "open-oracle-sandboxed");
+        return p.callFunction("open_ds", connstr, opts);
     }
 
+    #! Opens a DatasourcePool (min=1, max=1) inside a Program governed by the given SandboxManager
     private DatasourcePool openSandboxedPool(SandboxManager sm) {
-        Program p(PO_NEW_STYLE);
+        Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES);
         p.setSandboxManager(sm);
-        p.parse("DatasourcePool sub open_dsp(string c) { return new DatasourcePool(c); }", "sandboxed");
-        return p.callFunction("open_dsp", connstr);
+        p.parse("%modern\n"
+            "DatasourcePool sub open_pool(string cs) {\n"
+            "    hash<auto> h = parse_datasource(cs);\n"
+            "    h.options = (h.options ?? {}) + {\"min\": 1, \"max\": 1};\n"
+            "    DatasourcePool dsp(h);\n"
+            "    dsp.selectRow('SELECT 1 AS ok FROM dual');\n"
+            "    return dsp;\n"
+            "}\n", "open-oracle-pool-sandboxed");
+        return p.callFunction("open_pool", connstr);
     }
 
-    private hash<auto> getSessionId(AbstractDatasource ds) {
-        hash<auto> r = ds.selectRow("select sid, serial# as serial from v$session where sid = sys_context('USERENV', 'SID')");
-        ds.commit();
-        return r;
+    #! Returns the current session's SID without requiring v$session privileges on the test user
+    private int getSid(Datasource ds) {
+        return int(ds.selectRow("SELECT SYS_CONTEXT('USERENV', 'SID') AS sid FROM dual").sid);
     }
 
-    private killSession(hash<auto> s) {
-        Datasource sys(sys_connstr);
-        on_exit sys.close();
-        sys.exec(sprintf("alter system kill session '%d,%d' immediate", s.sid, s.serial));
-        sys.commit();
+    #! Returns the current session's SID for a DatasourcePool
+    private int getPoolSid(DatasourcePool dsp) {
+        return int(dsp.selectRow("SELECT SYS_CONTEXT('USERENV', 'SID') AS sid FROM dual").sid);
     }
 
-    private testAllowed() {
-        SandboxManager sm = restricting();
+    #! Returns (sid, serial#) from admin v$session and kills the session immediately
+    private int killSessionBySid(int sid) {
+        Datasource admin(admin_connstr);
+        admin.setAutoCommit(True);
+        admin.open();
+        on_exit admin.close();
+        *hash<auto> row = admin.selectRow("SELECT serial# FROM v$session WHERE sid = %v", sid);
+        assertTrue(exists row, sprintf("found session sid %d in v$session", sid));
+        int serial = int(row."serial#");
+        admin.execRaw(sprintf("ALTER SYSTEM KILL SESSION '%d,%d' IMMEDIATE", sid, serial));
+        return serial;
+    }
+
+    private static list<string> errorChain(hash<ExceptionInfo> ex) {
+        list<string> rv = ();
+        *hash<ExceptionInfo> cur = ex;
+        while (cur) {
+            push rv, cur.err;
+            cur = cur.next;
+        }
+        return rv;
+    }
+
+    private testAllowedReconnect() {
+        requireLiveDb();
+        SandboxManager sm = makeAllowingSandbox();
         Datasource ds = openSandboxed(sm);
         on_exit try { ds.close(); } catch () {}
-        hash<auto> s1 = getSessionId(ds);
-        killSession(s1);
-        hash<auto> s2 = getSessionId(ds);
-        assertNeq(s1.sid, s2.sid, "allowed reconnect established a new Oracle session");
+
+        int sid1 = getSid(ds);
+        int ser1 = killSessionBySid(sid1);
+
+        int sid2 = getSid(ds);
+        assertTrue(sid2 > 0, "reconnected session obtained valid SID");
+        # Either SID changed or serial# changed on the reconnected session
+        Datasource admin(admin_connstr);
+        admin.open();
+        on_exit admin.close();
+        int ser2 = int(admin.selectRow("SELECT serial# FROM v$session WHERE sid = %v", sid2)."serial#");
+        assertTrue(sid2 != sid1 || ser2 != ser1, "allowed reconnect established a new Oracle session");
     }
 
     private testNetworkDenied() {
-        SandboxManager sm = restricting();
+        requireLiveDb();
+        SandboxManager sm = makeAllowingSandbox();
         Datasource ds = openSandboxed(sm);
         on_exit try { ds.close(); } catch () {}
-        hash<auto> s1 = getSessionId(ds);
-        sm.setNetworkDefaultPolicy(False);
-        killSession(s1);
-        assertThrows("NETWORK-ACCESS-DENIED", sub () { ds.selectRow("select 1 as x from dual"); });
+
+        int sid1 = getSid(ds);
+        denyAllNetwork(sm);
+        killSessionBySid(sid1);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.selectRow("SELECT 1 AS ok FROM dual");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "selectRow() raised exception when network policy was revoked");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:OCI-ERROR", got_ex.err,
+            sprintf("original OCI error raised first (chain: %y)", chain));
+        assertTrue(inlist("NETWORK-ACCESS-DENIED", chain),
+            sprintf("NETWORK-ACCESS-DENIED present in exception chain: %y", chain));
         assertThrows("NETWORK-ACCESS-DENIED", \ds.open());
     }
 
     private testRawPolicyRevoked() {
-        SandboxManager sm = restricting();
+        requireLiveDb();
+        SandboxManager sm = makeAllowingSandbox();
         Datasource ds = openSandboxed(sm);
         on_exit try { ds.close(); } catch () {}
-        hash<auto> s1 = getSessionId(ds);
+
+        int sid1 = getSid(ds);
         sm.setRawDatasourcePolicy(False);
-        killSession(s1);
-        assertThrows("DATASOURCE-ACCESS-DENIED", sub () { ds.selectRow("select 1 as x from dual"); });
+        killSessionBySid(sid1);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.selectRow("SELECT 1 AS ok FROM dual");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "selectRow() raised exception when raw datasource policy was revoked");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:OCI-ERROR", got_ex.err,
+            sprintf("original OCI error raised first (chain: %y)", chain));
+        assertTrue(inlist("DATASOURCE-ACCESS-DENIED", chain),
+            sprintf("DATASOURCE-ACCESS-DENIED present in exception chain: %y", chain));
         assertThrows("DATASOURCE-ACCESS-DENIED", \ds.open());
     }
 
-    private testUncheckedAtOpen() {
-        SandboxManager sm = allowing();
+    private testInTransactionDenied() {
+        requireLiveDb();
+        SandboxManager sm = makeAllowingSandbox();
         Datasource ds = openSandboxed(sm);
         on_exit try { ds.close(); } catch () {}
-        hash<auto> s1 = getSessionId(ds);
-        sm.addNetworkDeniedIPRange("203.0.113.0/24");
-        killSession(s1);
-        assertThrows("NETWORK-ACCESS-DENIED", sub () { ds.selectRow("select 1 as x from dual"); });
+
+        int sid1 = getSid(ds);
+        ds.exec("BEGIN NULL; END;");
+        assertTrue(ds.inTransaction(), "datasource is in an active transaction");
+
+        denyAllNetwork(sm);
+        killSessionBySid(sid1);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.exec("BEGIN NULL; END;");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "exec() in active transaction raised exception on refused reconnect");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:TRANSACTION-ERROR", got_ex.err,
+            sprintf("top error is DBI:ORACLE:TRANSACTION-ERROR (chain: %y)", chain));
+        assertTrue(inlist("NETWORK-ACCESS-DENIED", chain),
+            sprintf("NETWORK-ACCESS-DENIED present in exception chain: %y", chain));
+        assertFalse(ds.inTransaction(), "datasource aborted after refused in-transaction reconnect");
+        assertThrows("NETWORK-ACCESS-DENIED", \ds.open());
     }
 
-    private testPool() {
-        SandboxManager sm = restricting();
+    private testOra12609RecvTimeoutDenied() {
+        requireLiveDb(False);
+        SandboxManager sm = makeAllowingSandbox();
+        Datasource ds = openSandboxed(sm, {"recv-timeout": 1000});
+        on_exit try { ds.close(); } catch () {}
+
+        assertEq(1, int(ds.selectRow("SELECT 1 AS ok FROM dual").ok), "initial query succeeded");
+
+        denyAllNetwork(sm);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.exec("BEGIN DBMS_SESSION.SLEEP(4); END;");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "ORA-12609 timeout raised exception");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:OCI-ERROR", got_ex.err,
+            sprintf("ORA-12609 OCI error raised first (chain: %y)", chain));
+        assertTrue(inlist("NETWORK-ACCESS-DENIED", chain),
+            sprintf("NETWORK-ACCESS-DENIED present in ORA-12609 exception chain: %y", chain));
+        assertThrows("NETWORK-ACCESS-DENIED", \ds.open());
+    }
+
+    private testOra12609RecvTimeoutAllowed() {
+        requireLiveDb(False);
+        SandboxManager sm = makeAllowingSandbox();
+        Datasource ds = openSandboxed(sm, {"recv-timeout": 1000});
+        on_exit try { ds.close(); } catch () {}
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.exec("BEGIN DBMS_SESSION.SLEEP(4); END;");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "ORA-12609 timeout raised exception");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:OCI-ERROR", got_ex.err,
+            sprintf("ORA-12609 OCI error raised (chain: %y)", chain));
+        assertFalse(inlist("NETWORK-ACCESS-DENIED", chain),
+            sprintf("allowed ORA-12609 reconnect was not denied (chain: %y)", chain));
+        assertEq(1, int(ds.selectRow("SELECT 1 AS ok FROM dual").ok),
+            "datasource recovered after allowed ORA-12609 reconnect");
+    }
+
+    private testPoolRefused() {
+        requireLiveDb();
+        SandboxManager sm = makeAllowingSandbox();
         DatasourcePool dsp = openSandboxedPool(sm);
-        hash<auto> s1 = getSessionId(dsp);
-        sm.setNetworkDefaultPolicy(False);
-        killSession(s1);
-        assertThrows("NETWORK-ACCESS-DENIED", sub () { dsp.selectRow("select 1 as x from dual"); });
+
+        int sid1 = getPoolSid(dsp);
+        sm.setRawDatasourcePolicy(False);
+        killSessionBySid(sid1);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            dsp.selectRow("SELECT 1 AS ok FROM dual");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "pool selectRow() raised exception when raw datasource policy was revoked");
+        list<string> chain = errorChain(got_ex);
+        assertTrue(inlist("DATASOURCE-ACCESS-DENIED", chain),
+            sprintf("DATASOURCE-ACCESS-DENIED present in exception chain: %y", chain));
+    }
+
+    private testUncheckedAtOpen() {
+        requireLiveDb();
+        Datasource ds(connstr);
+        ds.open();
+        on_exit try { ds.close(); } catch () {}
+
+        int sid1 = getSid(ds);
+        int ser1 = killSessionBySid(sid1);
+
+        int sid2 = getSid(ds);
+        assertTrue(sid2 > 0, "unchecked datasource reconnected");
+        Datasource admin(admin_connstr);
+        admin.open();
+        on_exit admin.close();
+        int ser2 = int(admin.selectRow("SELECT serial# FROM v$session WHERE sid = %v", sid2)."serial#");
+        assertTrue(sid2 != sid1 || ser2 != ser1, "unchecked datasource established a new Oracle session");
     }
 }

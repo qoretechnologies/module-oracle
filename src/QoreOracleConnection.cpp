@@ -746,10 +746,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         // freed by its caller
         abandonSession();
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
-        // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
-        // (qore#8669); a refused reconnect makes no connection, and the next use of the datasource reopens it
-        // through Datasource::open(), which checks it again; use a clean ExceptionSink because xsink already holds
-        // the timeout error
+        // check internal reconnect against the datasource's sandbox policies using a clean sink (qore#8669)
         {
             ExceptionSink check_xsink;
             if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
@@ -811,13 +808,12 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         logoff();
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
-        // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
-        // (qore#8669); a refused reconnect makes no connection, and the next use of the datasource reopens it
-        // through Datasource::open(), which checks it again; use a clean ExceptionSink in case xsink already holds
-        // a lost-transaction error
+        // check internal reconnect against the datasource's sandbox policies using a clean sink (qore#8669);
+        // raise the call's lost-connection error first (as the logon-failure path below does) before the denial
         {
             ExceptionSink check_xsink;
             if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
+                doException(who, errbuf, errcode, xsink);
                 xsink->assimilate(check_xsink);
                 // free state completely and close the datasource
                 abortConnection(xsink);
