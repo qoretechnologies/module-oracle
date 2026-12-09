@@ -745,6 +745,20 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         // the transaction back; the statement handle of the call is kept, as it belongs to the environment, and is
         // freed by its caller
         abandonSession();
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
+        // (qore#8669); a refused reconnect makes no connection, and the next use of the datasource reopens it
+        // through Datasource::open(), which checks it again; use a clean ExceptionSink because xsink already holds
+        // the timeout error
+        {
+            ExceptionSink check_xsink;
+            if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
+                xsink->assimilate(check_xsink);
+                abortConnection(xsink);
+                return false;
+            }
+        }
+#endif
         if (logon(xsink)) {
             abortConnection(xsink);
             return false;
@@ -795,6 +809,22 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     if (can_retry) {
         // try to reconnect
         logoff();
+
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
+        // (qore#8669); a refused reconnect makes no connection, and the next use of the datasource reopens it
+        // through Datasource::open(), which checks it again; use a clean ExceptionSink in case xsink already holds
+        // a lost-transaction error
+        {
+            ExceptionSink check_xsink;
+            if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
+                xsink->assimilate(check_xsink);
+                // free state completely and close the datasource
+                abortConnection(xsink);
+                return false;
+            }
+        }
+#endif
 
         //printd(5, "QoreOracleConnection::handleError() about to execute OCILogon() for reconnect (trans: %d)\n",
         //    ds.activeTransaction());
