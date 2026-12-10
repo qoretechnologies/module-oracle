@@ -71,5 +71,14 @@
     code configured has not chosen the connection, and its sandbox does not check the open.  With an older %Qore
     version, the setter of any option counts as code that chose the connection.
 
+    @section ora_sandbox_connections_reconnect Reconnecting a Lost Connection
+
+    When the driver reconnects a lost or timed-out session internally (both on the \c ORA-12609 receive-timeout
+    recovery path and on the lost-connection retry path), in a %Qore version that provides
+    \c qore_dbi_check_reconnect() (\c QORE_HAS_DBI_CHECK_RECONNECT) the reconnect is checked against the datasource's
+    sandbox policies in force at reconnect time before calling \c logon().  If the policy refuses the reconnect (for
+    example, after a sandbox tightens its network or raw datasource policy), the driver raises the lost-connection
+    error chained with the denial exception without attempting a reconnect and aborts the datasource.
+
     @since oracle 3.4.1
 */

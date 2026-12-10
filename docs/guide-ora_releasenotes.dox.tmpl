@@ -5,6 +5,10 @@
     @tableofcontents
 
     @section oracle3_4_1 oracle Driver Version 3.4.1
+    - fixed the driver's own reconnect of a lost connection not being checked against the sandbox: in a %Qore version
+      that checks such reconnects (\c QORE_HAS_DBI_CHECK_RECONNECT), it is decided with the policies in force at that
+      time, and a refused reconnect raises the denial and aborts the connection (see @ref ora_sandbox_connections)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8669">qore#8669</a>)
     - the driver declares that none of its options chooses the connection target, so code in a sandbox that only
       sets an option of a datasource that other code configured does not choose the connection (see @ref ora_sandbox_connections_options)
       (<a href="https://github.com/qoretechnologies/qore/issues/8346">issue 8346</a>)

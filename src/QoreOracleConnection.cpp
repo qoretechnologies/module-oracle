@@ -745,6 +745,17 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         // the transaction back; the statement handle of the call is kept, as it belongs to the environment, and is
         // freed by its caller
         abandonSession();
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        // check internal reconnect against the datasource's sandbox policies using a clean sink (qore#8669)
+        {
+            ExceptionSink check_xsink;
+            if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
+                xsink->assimilate(check_xsink);
+                abortConnection(xsink);
+                return false;
+            }
+        }
+#endif
         if (logon(xsink)) {
             abortConnection(xsink);
             return false;
@@ -795,6 +806,21 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     if (can_retry) {
         // try to reconnect
         logoff();
+
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        // check internal reconnect against the datasource's sandbox policies using a clean sink (qore#8669);
+        // raise the call's lost-connection error first (as the logon-failure path below does) before the denial
+        {
+            ExceptionSink check_xsink;
+            if (qore_dbi_check_reconnect(&ds, &check_xsink)) {
+                doException(who, errbuf, errcode, xsink);
+                xsink->assimilate(check_xsink);
+                // free state completely and close the datasource
+                abortConnection(xsink);
+                return false;
+            }
+        }
+#endif
 
         //printd(5, "QoreOracleConnection::handleError() about to execute OCILogon() for reconnect (trans: %d)\n",
         //    ds.activeTransaction());
