@@ -1,0 +1,592 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  oracle-commit-outcome.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Tests the "commit_outcome_unknown" key in the argument of the exceptions raised when the connection is lost in a
+    call that can commit (qore#9796).
+
+    The connections are made through a proxy that closes them either before it sends a request to the server or after
+    the server has answered it, so that it is known if the server executed the call; a second connection reads what
+    was committed.
+
+    Every connection is a logon through the listener, which refuses a burst of them with ORA-12516 (see
+    session-kill.qtest): the checks use one connection that is kept, and a datasource is used for as many cases as
+    possible.
+
+    Needs QORE_DB_CONNSTR_ORACLE (or the connection string as the first argument) with a host and a port.
+*/
+
+%modern
+
+%requires QUnit
+%requires oracle
+%requires Util
+
+%exec-class OracleCommitOutcomeTest
+
+#! What the proxy does with the next request on the open connections
+enum CutMode {
+    #! forwards everything
+    None = 0,
+    #! closes the connection; the server does not get the request
+    Before = 1,
+    #! sends the request, waits for the server's answer and closes the connection without forwarding the answer
+    After = 2,
+    #! sends the request and discards the answer, but keeps the connection
+    Discard = 3,
+}
+
+#! Forwards connections to the database's listener and can cut them at a request
+class CutProxy {
+    public {
+        #! the port that the proxy listens on, on 127.0.0.1
+        int port;
+    }
+
+    private {
+        string target;
+        Socket listener();
+        #! the connections: the client's and the server's socket, the mode, the number of requests to forward before
+        #! the mode applies, and if the request was seen
+        list<hash<auto>> conns();
+        Mutex lck();
+        #! the running threads
+        Counter threads();
+    }
+
+    constructor(string target) {
+        self.target = target;
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        startThread(\acceptConnections());
+    }
+
+    #! sets what is done with a request on the connections open now; new connections are forwarded
+    /** @param mode what to do
+        @param skip the number of requests to forward first
+    */
+    cut(CutMode mode, int skip = 0) {
+        AutoLock al(lck);
+        map conns[$#] += {"mode": mode, "skip": skip, "seen": False}, conns;
+    }
+
+    #! refuses new connections
+    closeListener() {
+        AutoLock al(lck);
+        listener.close();
+    }
+
+    #! closes the listener and all connections, and waits for the threads to end
+    stop() {
+        {
+            AutoLock al(lck);
+            listener.close();
+            foreach hash<auto> conn in (conns) {
+                conn.client.close();
+                conn.server.close();
+            }
+        }
+        threads.waitForZero();
+    }
+
+    private startThread(code c, *softlist<auto> args) {
+        threads.inc();
+        on_error threads.dec();
+        background sub () {
+            on_exit threads.dec();
+            try {
+                call_function_args(c, args);
+            } catch (hash<ExceptionInfo> ex) {
+                # a connection or the listener was closed
+            }
+        }();
+    }
+
+    private acceptConnections() {
+        while (True) {
+            Socket client = listener.accept();
+            Socket server();
+            server.connect(target, 10s);
+            int ix;
+            {
+                AutoLock al(lck);
+                ix = conns.size();
+                conns += {"client": client, "server": server, "mode": CutMode::None, "skip": 0, "seen": False};
+            }
+            startThread(\forward(), (client, server, ix, True));
+            startThread(\forward(), (server, client, ix, False));
+        }
+    }
+
+    private forward(Socket from, Socket to, int ix, bool request) {
+        on_exit {
+            from.close();
+            to.close();
+        }
+        while (True) {
+            binary data = from.recvBinary(0);
+            if (!data) {
+                break;
+            }
+            bool send = True;
+            {
+                AutoLock al(lck);
+                CutMode mode = conns[ix].mode;
+                if (mode != CutMode::None) {
+                    if (request && !conns[ix].seen) {
+                        if (conns[ix].skip) {
+                            --conns[ix].skip;
+                        } else if (mode == CutMode::Before) {
+                            break;
+                        } else {
+                            conns[ix].seen = True;
+                        }
+                    } else if (!request && conns[ix].seen) {
+                        if (mode == CutMode::After) {
+                            break;
+                        }
+                        send = False;
+                    }
+                }
+            }
+            if (send) {
+                to.send(data);
+            }
+        }
+    }
+}
+
+public class OracleCommitOutcomeTest inherits QUnit::Test {
+    private {
+        #! the connection string
+        *string connstr;
+
+        #! the parts of the connection string: before the host, the host, the port and the rest
+        *list<*string> parts;
+
+        #! the connection used for the checks; it does not use the proxy
+        Datasource check;
+
+        #! the names of the test's objects
+        string table;
+        string table2;
+
+        const Key = "commit_outcome_unknown";
+    }
+
+    constructor() : Test("OracleCommitOutcomeTest", "1.0", \ARGV) {
+        connstr = shift ARGV ?? ENV.QORE_DB_CONNSTR_ORACLE;
+        if (connstr) {
+            parts = connstr =~ x/^(.*%)([^:{%]+):([0-9]+)([^:]*)$/;
+        }
+        string id = get_random_string(12).lwr();
+        table = "qore_co_" + id;
+        table2 = "qore_cx_" + id;
+
+        addTestCase("commit", \testCommit());
+        addTestCase("rollback", \testRollback());
+        addTestCase("SQL commit", \testSqlCommit());
+        addTestCase("SQL commit without a transaction", \testIdleCommit());
+        addTestCase("autocommit", \testAutocommit());
+        addTestCase("statement object", \testStatement());
+        addTestCase("PL/SQL and DDL", \testImplicitCommit());
+        addTestCase("DDL executed again", \testDdlRetry());
+        addTestCase("statements that do not commit", \testNoCommit());
+        addTestCase("server errors", \testServerErrors());
+        addTestCase("receive timeout", \testReceiveTimeout());
+        addTestCase("no new connection", \testNoReconnect());
+        addTestCase("direct path load", \testBulkLoad());
+        addTestCase("rows of a direct path load", \testBulkLoadRows());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        if (parts) {
+            check = new Datasource(connstr);
+            check.exec("create table " + table + " (id int)");
+            check.commit();
+        }
+    }
+
+    globalTearDown() {
+        if (check) {
+            on_exit check.close();
+            on_exit check.rollback();
+            foreach string name in (table, table2) {
+                check.exec("begin execute immediate 'drop table " + name + " purge'; exception when others then "
+                    "if sqlcode != -942 then raise; end if; end;");
+            }
+        }
+    }
+
+    setUp() {
+        if (!parts) {
+            testSkip("QORE_DB_CONNSTR_ORACLE with a host and a port is needed");
+        }
+        check.exec("delete from " + table);
+        check.commit();
+    }
+
+    private CutProxy getProxy() {
+        return new CutProxy(parts[1] + ":" + parts[2]);
+    }
+
+    private Datasource getDatasource(CutProxy proxy) {
+        Datasource ds(sprintf("%s127.0.0.1:%d%s", parts[0], proxy.port, parts[3]));
+        ds.open();
+        return ds;
+    }
+
+    #! returns the number of rows committed, read on another connection; waits for the lost transaction to end
+    private int count() {
+        on_exit check.rollback();
+        check.exec("lock table " + table + " in exclusive mode wait 60");
+        return check.selectRow("select count(1) c from " + table).c;
+    }
+
+    private bool exists(string name) {
+        on_exit check.rollback();
+        return check.selectRow("select count(1) c from user_tables where table_name = upper(%v)", name).c == 1;
+    }
+
+    #! executes the call and returns the exception
+    private hash<ExceptionInfo> getError(code c, string label) {
+        try {
+            c();
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
+        }
+        fail(label + ": no exception was raised");
+    }
+
+    #! checks the key in every exception of the chain; no exception has the key if the outcome is known
+    private checkMark(hash<ExceptionInfo> ex, bool marked, string label) {
+        *hash<ExceptionInfo> next = ex;
+        while (next) {
+            if (marked) {
+                assertEq(True, next.arg{Key}, label + ": " + next.err);
+            } else {
+                assertFalse(next.arg.typeCode() == NT_HASH && next.arg.hasKey(Key), label + ": " + next.err);
+            }
+            next = next.next;
+        }
+    }
+
+    testCommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        foreach CutMode mode in (CutMode::Before, CutMode::After) {
+            string label = sprintf("cut %y", mode);
+            ds.exec("delete from " + table);
+            ds.commit();
+            ds.exec("insert into " + table + " values (1)");
+            proxy.cut(mode);
+            hash<ExceptionInfo> ex = getError(\ds.commit(), label);
+            assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, label);
+            assertRegex("it is not known if the transaction was committed", ex.desc, label);
+            assertNRegex("has been lost", ex.desc, label);
+            checkMark(ex, True, label);
+            assertRegex("^OCI-[0-9]+$", ex.arg.alterr, label + ": the Oracle code is kept");
+            assertEq(mode == CutMode::After ? 1 : 0, count(), label);
+            # the datasource can be used again
+            ds.rollback();
+            assertEq(1, ds.selectRow("select 1 n from dual").n, label);
+            ds.rollback();
+        }
+    }
+
+    testRollback() {
+        foreach CutMode mode in (CutMode::Before, CutMode::After) {
+            string label = sprintf("cut %y", mode);
+            CutProxy proxy = getProxy();
+            on_exit proxy.stop();
+            Datasource ds = getDatasource(proxy);
+            foreach *string sql in (NOTHING, "rollback") {
+                ds.exec("insert into " + table + " values (1)");
+                proxy.cut(mode);
+                hash<ExceptionInfo> ex = getError(sql ? sub () { ds.exec(sql); } : \ds.rollback(), label);
+                assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, label);
+                assertRegex("transaction has been lost: ", ex.desc, label);
+                checkMark(ex, False, label);
+                assertEq(0, count(), label);
+                try {
+                    ds.rollback();
+                } catch (hash<ExceptionInfo> ex1) {
+                    # the datasource can be closed
+                }
+            }
+        }
+    }
+
+    testSqlCommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        foreach string sql in ("commit", " /* x */ COMMIT work", "-- x\ncommit") {
+            foreach CutMode mode in (sql == "commit" ? (CutMode::Before, CutMode::After) : (CutMode::After,)) {
+                string label = sprintf("%y cut %y", sql, mode);
+                ds.exec("delete from " + table);
+                ds.commit();
+                ds.exec("insert into " + table + " values (1)");
+                proxy.cut(mode);
+                hash<ExceptionInfo> ex = getError(sub () { ds.execRaw(sql); }, label);
+                assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, label);
+                assertRegex("it is not known if the transaction was committed", ex.desc, label);
+                checkMark(ex, True, label);
+                # the driver has connected again; the error of a connection that is closed would follow
+                assertFalse(exists ex.next, label);
+                assertEq(mode == CutMode::After ? 1 : 0, count(), label);
+                ds.rollback();
+            }
+        }
+    }
+
+    #! a commit is not executed again on a new session, where it would report success
+    testIdleCommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        foreach CutMode mode in (CutMode::Before, CutMode::After) {
+            string label = sprintf("cut %y", mode);
+            ds.setAutoCommit(True);
+            ds.select("select 1 from dual");
+            proxy.cut(mode);
+            hash<ExceptionInfo> ex = getError(sub () { ds.exec("commit"); }, label);
+            assertEq("DBI:ORACLE:OCI-ERROR", ex.err, label);
+            checkMark(ex, True, label);
+            assertEq(1, ds.selectRow("select 1 n from dual").n, label);
+        }
+    }
+
+    #! the commit made by %Qore after each statement
+    testAutocommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        ds.setAutoCommit(True);
+        proxy.cut(CutMode::After, 1);
+        hash<ExceptionInfo> ex = getError(sub () { ds.exec("insert into " + table + " values (1)"); }, "autocommit");
+        checkMark(ex, True, "autocommit");
+        assertEq(1, count());
+
+        # the statement itself is lost before the commit: it is executed again and committed once
+        ds = getDatasource(proxy);
+        ds.setAutoCommit(True);
+        proxy.cut(CutMode::After);
+        ds.exec("insert into " + table + " values (2)");
+        assertEq(2, count());
+    }
+
+    testStatement() {
+        foreach hash<auto> h in (
+            {"sql": "commit", "mark": True, "count": 1},
+            {"sql": "begin insert into " + table + " values (2); commit; end;", "mark": True, "count": 2},
+            {"sql": "insert into " + table + " values (2)", "mark": False, "count": 0},
+        ) {
+            CutProxy proxy = getProxy();
+            on_exit proxy.stop();
+            Datasource ds = getDatasource(proxy);
+            ds.exec("delete from " + table);
+            ds.commit();
+            ds.exec("insert into " + table + " values (1)");
+            SQLStatement stmt(ds);
+            stmt.prepare(h.sql);
+            proxy.cut(CutMode::After);
+            hash<ExceptionInfo> ex = getError(\stmt.exec(), h.sql);
+            assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, h.sql);
+            checkMark(ex, h.mark, h.sql);
+            assertEq(h.count, count(), h.sql);
+            ds.rollback();
+        }
+    }
+
+    testImplicitCommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        foreach hash<auto> h in (
+            {"sql": "begin insert into " + table + " values (2); commit; end;", "count": 2},
+            # no commit; the driver cannot know that
+            {"sql": "begin null; end;", "count": 0},
+            {"sql": "create table " + table2 + " (id int)", "count": 1},
+            {"sql": "alter table " + table2 + " add (x int)", "count": 1},
+            {"sql": "truncate table " + table2, "count": 1},
+            {"sql": "comment on table " + table2 + " is 'x'", "count": 1},
+            {"sql": "drop table " + table2, "count": 1},
+        ) {
+            ds.exec("delete from " + table);
+            ds.commit();
+            ds.exec("insert into " + table + " values (1)");
+            proxy.cut(CutMode::After);
+            hash<ExceptionInfo> ex = getError(sub () { ds.exec(h.sql); }, h.sql);
+            assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, h.sql);
+            assertRegex("transaction has been lost, unless the call committed it", ex.desc, h.sql);
+            checkMark(ex, True, h.sql);
+            assertEq(h.count, count(), h.sql);
+            ds.rollback();
+        }
+    }
+
+    #! without a transaction, a statement is executed again after a lost connection: if the second execution fails,
+    #! the first one can have succeeded
+    testDdlRetry() {
+        string sql = "create table " + table2 + " (id int)";
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        ds.setAutoCommit(True);
+        proxy.cut(CutMode::Before);
+        ds.exec(sql);
+        assertTrue(exists(table2));
+        ds.exec("drop table " + table2 + " purge");
+
+        proxy.cut(CutMode::After);
+        hash<ExceptionInfo> ex = getError(sub () { ds.exec(sql); }, "after");
+        assertRegex("ORA-00955", ex.desc);
+        checkMark(ex, True, "after");
+        assertTrue(exists(table2));
+        ds.exec("drop table " + table2 + " purge");
+    }
+
+    testNoCommit() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        foreach string sql in ("update " + table + " set id = 2", "select id from " + table,
+            "merge into " + table + " t using dual on (t.id = 1) when matched then update set t.id = 2",
+            "  -- x\n /* y */ SavePoint a", "lock table " + table + " in share mode",
+            "set constraints all deferred",
+            "alter /* x */ session set nls_language = 'AMERICAN'") {
+            ds.exec("insert into " + table + " values (1)");
+            proxy.cut(CutMode::After);
+            hash<ExceptionInfo> ex = getError(sub () { ds.exec(sql); }, sql);
+            assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.err, sql);
+            assertRegex("transaction has been lost: ", ex.desc, sql);
+            checkMark(ex, False, sql);
+            assertEq(0, count(), sql);
+            ds.rollback();
+        }
+    }
+
+    #! an answer of the server is a known outcome, except for the errors that say otherwise
+    testServerErrors() {
+        on_exit check.rollback();
+        code raise_error = string sub (int code) {
+            return sprintf("declare e exception; pragma exception_init(e, -%d); begin raise e; end;", code);
+        };
+        foreach hash<auto> h in (
+            {"sql": "create table " + table + " (id int)", "code": "ORA-00955", "mark": False},
+            {"sql": raise_error(1), "code": "ORA-00001", "mark": False},
+            {"sql": raise_error(2091), "code": "ORA-02091", "mark": False},
+            {"sql": raise_error(1013), "code": "ORA-01013", "mark": True},
+            {"sql": raise_error(2050), "code": "ORA-02050", "mark": True},
+            {"sql": raise_error(2054), "code": "ORA-02054", "mark": True},
+            {"sql": raise_error(25405), "code": "ORA-25405", "mark": True},
+            {"sql": raise_error(25408), "code": "ORA-25408", "mark": True},
+        ) {
+            hash<ExceptionInfo> ex = getError(sub () { check.exec(h.sql); }, h.code);
+            assertRegex(h.code, ex.desc);
+            checkMark(ex, h.mark, h.code);
+            assertRegex("^OCI-[0-9]+$", ex.arg.alterr, h.code);
+        }
+    }
+
+    testReceiveTimeout() {
+        foreach hash<auto> h in ({"sql": NOTHING, "mark": True}, {"sql": "commit", "mark": True},
+            {"sql": "update " + table + " set id = 2", "mark": False}) {
+            string label = h.sql ?? "commit()";
+            CutProxy proxy = getProxy();
+            on_exit proxy.stop();
+            Datasource ds = getDatasource(proxy);
+            ds.exec("delete from " + table);
+            ds.commit();
+            ds.exec("insert into " + table + " values (1)");
+            ds.setOption("recv-timeout", 1000);
+            proxy.cut(CutMode::Discard);
+            hash<ExceptionInfo> ex = getError(h.sql ? sub () { ds.exec(h.sql); } : \ds.commit(), label);
+            assertRegex("ORA-12609", ex.desc, label);
+            assertEq("DBI:ORACLE:TRANSACTION-ERROR", ex.next.err, label);
+            assertRegex(h.mark ? "not known if the transaction was committed$" : "transaction has been lost$",
+                ex.next.desc, label);
+            checkMark(ex, h.mark, label);
+            assertEq(h.mark ? 1 : 0, count(), label);
+            ds.rollback();
+        }
+    }
+
+    #! the errors of a failed reconnection are marked too, and the datasource is closed
+    testNoReconnect() {
+        foreach *string sql in (NOTHING, "commit", "begin commit; end;") {
+            string label = sql ?? "commit()";
+            CutProxy proxy = getProxy();
+            on_exit proxy.stop();
+            Datasource ds = getDatasource(proxy);
+            ds.exec("delete from " + table);
+            ds.commit();
+            ds.exec("insert into " + table + " values (1)");
+            proxy.closeListener();
+            proxy.cut(CutMode::After);
+            hash<ExceptionInfo> ex = getError(sql ? sub () { ds.exec(sql); } : \ds.commit(), label);
+            assertTrue(exists ex.next, label);
+            checkMark(ex, True, label);
+            assertEq(1, count(), label);
+            try {
+                ds.rollback();
+            } catch (hash<ExceptionInfo> ex1) {
+                # there is no connection
+            }
+        }
+    }
+
+    #! ends a direct path load; the finish commits the rows
+    testBulkLoad() {
+        foreach hash<auto> h in ({"finish": True, "mark": True}, {"finish": False, "mark": False}) {
+            string label = sprintf("finish: %y", h.finish);
+            CutProxy proxy = getProxy();
+            on_exit proxy.stop();
+            Datasource ds = getDatasource(proxy);
+            if (!ds.bulkLoadBegin(table, ("ID",))) {
+                testSkip("no direct path load");
+            }
+            ds.bulkLoadRows({"ID": (1, 2, 3)});
+            proxy.cut(CutMode::Before);
+            hash<ExceptionInfo> ex = getError(sub () { ds.bulkLoadEnd(h.finish); }, label);
+            checkMark(ex, h.mark, label);
+            endLoad(ds);
+            assertEq(0, count(), label);
+        }
+    }
+
+    #! the connection is lost while rows are sent: nothing is committed
+    testBulkLoadRows() {
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        Datasource ds = getDatasource(proxy);
+        if (!ds.bulkLoadBegin(table, ("ID",))) {
+            testSkip("no direct path load");
+        }
+        proxy.cut(CutMode::Before);
+        # enough rows for the client to send them
+        hash<ExceptionInfo> ex = getError(sub () { ds.bulkLoadRows({"ID": (map $1, xrange(1, 200000))}); }, "rows");
+        checkMark(ex, False, "rows");
+        endLoad(ds);
+        assertEq(0, count());
+    }
+
+    #! ends the load and the transaction of a lost connection, and checks that the datasource can be used again
+    private endLoad(Datasource ds) {
+        foreach code c in (sub () { ds.bulkLoadEnd(False); }, \ds.rollback()) {
+            try {
+                c();
+            } catch (hash<ExceptionInfo> ex) {
+                # the load has ended or the datasource is closed
+            }
+        }
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        ds.rollback();
+    }
+}

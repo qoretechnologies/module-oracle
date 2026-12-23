@@ -5,6 +5,10 @@
     @tableofcontents
 
     @section oracle3_4_3 oracle Driver Version 3.4.3
+    - if the connection is lost in a call that can commit, the exceptions have the key \c commit_outcome_unknown in
+      their \c arg hash, as the server may have committed; a \c COMMIT executed as an SQL statement is no longer
+      executed again on a new session (see @ref ora_commit_outcome)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9796">qore#9796</a>)
     - fixed a possible crash when the connection was lost in a direct path load
 
     @section oracle3_4_2 oracle Driver Version 3.4.2

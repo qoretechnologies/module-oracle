@@ -569,7 +569,62 @@ void QoreOracleConnection::clearCache() {
    OCI_ListClear(&ocilib, ocilib_cn->tinfs);
 }
 
-int QoreOracleConnection::checkerr(sword status, const char* query_name, ExceptionSink* xsink, bool* retry) {
+void QoreOracleConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {
+    if (!xsink->isException()) {
+        return;
+    }
+    // takes the exceptions out of the sink
+    ReferenceHolder<QoreHashNode> info(xsink->getExceptionInfo(), xsink);
+    for (const QoreHashNode* ex = *info; ex; ex = ex->getKeyValue("next").get<const QoreHashNode>()) {
+        QoreValue old = ex->getKeyValue("arg");
+        // a new hash, as the type of the old one can refuse the key
+        ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+        if (old.getType() == NT_HASH) {
+            arg->merge(old.get<const QoreHashNode>(), nullptr);
+        } else if (old) {
+            arg->setKeyValue("arg", old.refSelf(), nullptr);
+        }
+        arg->setKeyValue("commit_outcome_unknown", true, nullptr);
+        QoreStringValueHelper err(ex->getKeyValue("err"));
+        QoreStringValueHelper desc(ex->getKeyValue("desc"));
+        xsink->raiseException(new QoreStringNode(**err), new QoreStringNode(**desc), arg.release());
+    }
+}
+
+// what a lost connection means for the transaction in progress
+static const char* oracle_lost_transaction(const OracleCommitCall* call) {
+    switch (call ? call->kind : OracleCommitKind::None) {
+        case OracleCommitKind::Commit:
+            return "it is not known if the transaction was committed";
+        case OracleCommitKind::Possible:
+            return "transaction has been lost, unless the call committed it";
+        case OracleCommitKind::None:
+            break;
+    }
+    return "transaction has been lost";
+}
+
+// server errors that say that the outcome of the call or of the transaction is not known, although the session can
+// still be used
+static bool oracle_outcome_unknown(sb4 errcode) {
+    switch (errcode) {
+        // user requested cancel of current operation
+        case 1013:
+        // transaction rolled back, some remote databases may be in-doubt
+        case 2050:
+        // transaction in-doubt
+        case 2054:
+        // transaction status unknown
+        case 25405:
+        // cannot safely replay call
+        case 25408:
+            return true;
+    }
+    return false;
+}
+
+int QoreOracleConnection::checkerr(sword status, const char* query_name, ExceptionSink* xsink, bool* retry,
+        OracleCommitCall* call) {
     sb4 errcode = 0;
 
     //printd(5, "QoreOracleConnection::checkerr(%p, %d, %s, isEvent=%d)\n", errhp, status, query_name ? query_name : "none", *xsink);
@@ -589,7 +644,7 @@ int QoreOracleConnection::checkerr(sword status, const char* query_name, Excepti
         }
 
         case OCI_ERROR: {
-            bool retry_flag = handleError(xsink, query_name, (bool)retry);
+            bool retry_flag = handleError(xsink, query_name, (bool)retry, nullptr, call);
             if (retry) {
                 assert(!*retry);
                 *retry = retry_flag;
@@ -697,7 +752,7 @@ int QoreOracleConnection::applyRecvTimeout(ub4 ms, ExceptionSink* xsink) {
 }
 
 bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bool can_retry,
-        QorePreparedStatement* stmt) {
+        QorePreparedStatement* stmt, OracleCommitCall* call) {
     // see if we have a lost connection from the error code
     int ping = -1;
 
@@ -726,10 +781,13 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // timeout is reported, and the connection is made again, so that the datasource can be used; the statement is
     // not executed again, as it can have run on the server, and a transaction in progress is lost
     if (errcode == 12609) {
+        if (call) {
+            call->setUnknown();
+        }
         doException(who, errbuf, errcode, xsink);
         if (ds.activeTransaction()) {
             xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the receive timeout of the connection to the "
-                "Oracle database server ended a call while in a transaction; transaction has been lost");
+                "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
         clearStatements(nullptr, xsink);
         ds.connectionLost(xsink);
@@ -771,12 +829,19 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
 
     if (ping) {
         //printd(5, "QoreOracleConnection::handleError() error, but it's connected; who: %s\n", who);
+        if (call && oracle_outcome_unknown(errcode)) {
+            call->setUnknown();
+        }
         doException(who, errbuf, errcode, xsink);
         return false;
     }
 
     // the session is gone: its resources (ex: temporary LOBs) were released by the server and cannot be freed
     lost = true;
+    // the server can have executed the call before the connection was lost
+    if (call) {
+        call->setUnknown();
+    }
 
     // if there is at least one SQLStatement active on the connection, there will be a transaction in place
     // therefore in all cases all statements will be invalidated and closed when we lose a connection
@@ -788,7 +853,8 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
         arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
         xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
-            "lost while in a transaction; transaction has been lost: %s: %s", who ? who : "<unknown>", msg.c_str());
+            "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
+            msg.c_str());
     }
 
     // free the session state of the statements while the driver-specific context data is still present
@@ -1109,7 +1175,15 @@ int QoreOracleConnection::commit(ExceptionSink* xsink) {
       QoreOracleCancelHelper cancel_helper(svchp, errhp);
       rc = OCITransCommit(svchp, errhp, (ub4) 0);
    }
-   return checkerr(rc, "QoreOracleConnection:commit()", xsink);
+   OracleCommitCall call(OracleCommitKind::Commit);
+   if (checkerr(rc, "QoreOracleConnection:commit()", xsink, nullptr, &call)) {
+      // the connection can have been deleted here
+      if (call.unknown) {
+         markCommitOutcomeUnknown(xsink);
+      }
+      return -1;
+   }
+   return 0;
 }
 
 int QoreOracleConnection::rollback(ExceptionSink* xsink) {

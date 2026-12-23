@@ -2085,6 +2085,17 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
 }
 
 int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oci_flags) {
+    // the state is on the stack, as an error can reset the statement and delete the connection
+    OracleCommitCall call((oci_flags & OCI_DESCRIBE_ONLY) ? OracleCommitKind::None : commit_kind);
+    int rc = executeIntern(xsink, who, oci_flags, call);
+    if (rc && call.unknown) {
+        QoreOracleConnection::markCommitOutcomeUnknown(xsink);
+    }
+    return rc;
+}
+
+int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, int oci_flags,
+        OracleCommitCall& call) {
     assert(conn.svchp);
 
     // Check for interrupt before query execution
@@ -2114,7 +2125,10 @@ int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oc
     //printd(5, "QoreOracleStatement::execute() stmthp: %p status: %d (OCI_ERROR: %d)\n", stmthp, status, OCI_ERROR);
     if (status == OCI_ERROR) {
         // if the connection was lost and has been made again, this statement is prepared and bound again
-        if (!conn.handleError(xsink, who, true, this)) {
+        // a commit is never executed again, as it would succeed on the new session, which has no transaction; in a
+        // transaction, no statement is executed again
+        bool can_retry = call.kind != OracleCommitKind::Commit || ds->activeTransaction();
+        if (!conn.handleError(xsink, who, can_retry, this, &call)) {
             assert(*xsink);
             return -1;
         }
@@ -2136,11 +2150,12 @@ int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oc
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
             status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, iters, 0, 0, 0, OCI_DEFAULT | oci_flags);
         }
-        if (status && conn.checkerr(status, who, xsink)) {
+        if (status && conn.checkerr(status, who, xsink, nullptr, &call)) {
             return -1;
         }
-    } else if (status && conn.checkerr(status, who, xsink))
+    } else if (status && conn.checkerr(status, who, xsink, nullptr, &call)) {
         return -1;
+    }
 
     return 0;
 }

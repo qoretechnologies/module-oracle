@@ -24,6 +24,10 @@
 #include "oracle.h"
 #include "ocilib/ocilib_internal.h"
 
+#include <cctype>
+#include <cstring>
+#include <string>
+
 namespace {
 static bool oracle_columnar_decimal_metadata_supported(sb2 precision, sb1 scale) {
     return precision > 0 && precision <= 38 && scale >= 0 && scale <= precision;
@@ -514,6 +518,56 @@ static std::string oracle_columnar_unique_name(const QoreString& name, std::unor
 }
 }
 #endif
+
+// returns the next word of the SQL in upper case, after white space and comments, and moves the pointer after it
+static std::string oracle_sql_word(const char*& sql) {
+    while (*sql) {
+        if (isspace((unsigned char)*sql)) {
+            ++sql;
+        } else if (sql[0] == '-' && sql[1] == '-') {
+            sql += strcspn(sql, "\n");
+        } else if (sql[0] == '/' && sql[1] == '*') {
+            const char* end = strstr(sql + 2, "*/");
+            sql = end ? end + 2 : sql + strlen(sql);
+        } else {
+            break;
+        }
+    }
+    std::string rv;
+    while (isalpha((unsigned char)*sql)) {
+        rv += (char)toupper((unsigned char)*sql++);
+    }
+    return rv;
+}
+
+OracleCommitKind QoreOracleStatement::getCommitKind(ub2 stype, const char* sql) {
+    // OCI documents the types up to 10 (OCI_STMT_CALL) and OCI_STMT_MERGE; the client gives the others too
+    constexpr ub2 stmt_rollback = 17;
+    constexpr ub2 stmt_commit = 21;
+    switch (stype) {
+        case stmt_commit:
+            return OracleCommitKind::Commit;
+        case OCI_STMT_SELECT:
+        case OCI_STMT_INSERT:
+        case OCI_STMT_UPDATE:
+        case OCI_STMT_DELETE:
+        case OCI_STMT_MERGE:
+        case stmt_rollback:
+            return OracleCommitKind::None;
+        case OCI_STMT_ALTER:
+            // ALTER SESSION does not commit, unlike the DDL statements
+            oracle_sql_word(sql);
+            return oracle_sql_word(sql) == "SESSION" ? OracleCommitKind::None : OracleCommitKind::Possible;
+        case OCI_STMT_UNKNOWN: {
+            // the client gives no type for transaction control other than COMMIT and ROLLBACK, or for some DDL
+            std::string word = oracle_sql_word(sql);
+            return word == "SAVEPOINT" || word == "LOCK" || word == "SET" ? OracleCommitKind::None
+                : OracleCommitKind::Possible;
+        }
+    }
+    // PL/SQL can commit, and other DDL statements commit before and after they are executed
+    return OracleCommitKind::Possible;
+}
 
 int QoreOracleStatement::setupDateDescriptor(OCIDateTime*& odt, ExceptionSink* xsink) {
     if (conn.descriptorAlloc((dvoid**)&odt, QORE_DTYPE_TIMESTAMP, "QoreOracleStatement::setupDateDecriptor()", xsink))

@@ -19,8 +19,7 @@
       \c DBI:ORACLE:TRANSACTION-ERROR exception whose description includes the original Oracle error, followed by the
       lost connection error (with earlier versions, only the lost connection error is raised), and the
       \c Datasource is closed and is opened again on its next use.  If the connection is lost during a commit, the
-      server can have committed the transaction before the connection was lost, whatever the description says:
-      check this before the transaction is executed again, unless it can safely be executed twice
+      server can have committed the transaction before the connection was lost: see @ref ora_commit_outcome
     - <b>other operations that cannot be executed again</b> (ex: fetching from an open statement, or creating a temporary LOB
       for a bind value): the lost connection error is raised (ex: \c ORA-00028, \c ORA-03113, or \c ORA-03135), after a
       \c DBI:ORACLE:TRANSACTION-ERROR exception if a transaction was lost, and the \c Datasource is closed and is
@@ -36,9 +35,51 @@
     with \c ORA-12609; the statement is not executed again, as it can have run on the server, and a transaction in
     progress is lost.
 
+    @section ora_commit_outcome Commits with an Unknown Outcome
+
+    If the server's answer to a call that can commit is lost, the server may have committed already.  Since version
+    3.4.3, the driver sets the key \c commit_outcome_unknown to \c True in the \c arg hash of every exception raised
+    for the call, including the exceptions in the \c next key.  Check on the server if the transaction was committed
+    before it is executed again, unless it can safely be executed twice.
+
+    The key is set if the connection was lost, or if the receive timeout ended the call, in one of the following:
+    - \c Datasource::commit(), including the commit made after each statement in autocommit mode
+    - the SQL statement \c COMMIT; it is not executed again on a new session, also outside of a transaction
+    - a PL/SQL block or \c CALL, which can contain a commit; the driver does not know if it does
+    - a DDL statement, as Oracle commits before and after it, and any other statement for which the Oracle client
+      gives no type.  Outside of a transaction, these statements are executed again on the new session; the key is set
+      if the second execution fails, as in this case the first one can have been successful
+    - the end of a successful direct path load, which commits its rows (see @ref oracleora_native_bulk_loadguide)
+
+    The key is also set in these calls for the server errors \c ORA-01013 (the call was cancelled), \c ORA-02050,
+    \c ORA-02054, \c ORA-25405 and \c ORA-25408, which say that the outcome is not known or that the call cannot be
+    repeated safely.  It is also set if the session was killed (\c ORA-00028), as the error does not tell if the
+    commit was made before.
+
+    The key is not set for:
+    - a rollback, as nothing is committed
+    - queries, \c INSERT, \c UPDATE, \c DELETE, \c MERGE, \c SAVEPOINT, <tt>LOCK TABLE</tt>, <tt>SET</tt> statements and
+      <tt>ALTER SESSION</tt>, which do not commit.  Changes that a function or trigger commits in an autonomous
+      transaction are independent of the transaction and are not reported
+    - any other error returned by the server, as the outcome of the call is known.  Note that Oracle commits the
+      transaction before a DDL statement also if the statement then fails, and that a PL/SQL block can commit before
+      it raises an error
+
+    @code{.py}
+try {
+    ds.commit();
+} catch (hash<ExceptionInfo> ex) {
+    if (ex.arg.commit_outcome_unknown) {
+        # check on the server if the transaction was committed
+    }
+    rethrow;
+}
+    @endcode
+
     @section ora_lost_connection_restart Restarting Transactions
 
     \c SqlUtil::get_restart_transaction_reason() and \c SqlUtil::RestartableTransaction recognize
     \c DBI:ORACLE:TRANSACTION-ERROR and the Oracle errors raised when a connection is lost as errors that require
-    the transaction to be restarted.
+    the transaction to be restarted.  They do not check the \c commit_outcome_unknown key (see
+    @ref ora_commit_outcome).
 */

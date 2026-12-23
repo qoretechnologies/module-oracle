@@ -40,6 +40,7 @@ EXTRA_DIST = COPYING.MIT COPYING.LGPL AUTHORS README \
 	test/sql-stmt-describe.q \
     test/oracle.qtest \
 	test/oracle-native-bulk-load.qtest \
+	test/oracle-commit-outcome.qtest \
 	test/oracle-lost-connection.qtest \
 	test/session-kill.qtest \
 	$(USER_MODULES) \

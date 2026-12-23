@@ -725,8 +725,14 @@ public:
                 rc = success ? OCIDirPathFinish(ctx, conn.errhp) : OCIDirPathAbort(ctx, conn.errhp);
             }
             prepared = false;
+            // OCIDirPathFinish() commits the rows
+            OracleCommitCall call(success ? OracleCommitKind::Commit : OracleCommitKind::None);
             if (conn.checkerr(rc, success ? "QoreOracleBulkLoadState::terminate() OCIDirPathFinish"
-                                         : "QoreOracleBulkLoadState::terminate() OCIDirPathAbort", xsink)) {
+                                         : "QoreOracleBulkLoadState::terminate() OCIDirPathAbort", xsink, nullptr,
+                    &call)) {
+                if (call.unknown) {
+                    QoreOracleConnection::markCommitOutcomeUnknown(xsink);
+                }
                 cleanup_ok = false;
                 // a lost session has no load to abort
                 if (success && !conn.isLost() && conn.svchp == svchp) {

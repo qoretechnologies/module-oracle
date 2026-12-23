@@ -340,6 +340,9 @@ public:
 
     DLLLOCAL int execute(ExceptionSink* xsink, const char* who, int oci_flags = 0);
 
+    //! executes the statement; sets in \a call if it can have committed although the answer was lost
+    DLLLOCAL int executeIntern(ExceptionSink* xsink, const char* who, int oci_flags, OracleCommitCall& call);
+
     DLLLOCAL int bind(const QoreListNode* args, ExceptionSink* xsink);
     DLLLOCAL int bindPlaceholders(const QoreListNode* args, ExceptionSink* xsink);
     DLLLOCAL int bindValues(const QoreListNode* args, ExceptionSink* xsink);
