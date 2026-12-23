@@ -16,6 +16,98 @@
 
 %exec-class OracleRecvTimeoutTest
 
+#! Forwards connections to the database's listener; can stop forwarding on the connections that are open
+class StallProxy {
+    public {
+        #! the port that the proxy listens on, on 127.0.0.1
+        int port;
+    }
+
+    private {
+        string target;
+        Socket listener();
+        #! the open connections: the client's socket, the server's socket and whether data is still forwarded
+        list<hash<auto>> conns();
+        Mutex lck();
+        #! the running threads
+        Counter threads();
+    }
+
+    constructor(string target) {
+        self.target = target;
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        startThread(\acceptConnections());
+    }
+
+    #! data of the connections open now is discarded from now on; new connections are forwarded
+    stall() {
+        AutoLock al(lck);
+        map conns[$#].stalled = True, conns;
+    }
+
+    #! closes the listener and all connections, and waits for the threads to end
+    stop() {
+        {
+            AutoLock al(lck);
+            listener.close();
+            foreach hash<auto> conn in (conns) {
+                conn.client.close();
+                conn.server.close();
+            }
+        }
+        threads.waitForZero();
+    }
+
+    private startThread(code c, *softlist<auto> args) {
+        threads.inc();
+        on_error threads.dec();
+        background sub () {
+            on_exit threads.dec();
+            try {
+                call_function_args(c, args);
+            } catch (hash<ExceptionInfo> ex) {
+                # a connection or the listener was closed
+            }
+        }();
+    }
+
+    private acceptConnections() {
+        while (True) {
+            Socket client = listener.accept();
+            Socket server();
+            server.connect(target, 10s);
+            int ix;
+            {
+                AutoLock al(lck);
+                ix = conns.size();
+                conns += {"client": client, "server": server, "stalled": False};
+            }
+            startThread(\forward(), (client, server, ix));
+            startThread(\forward(), (server, client, ix));
+        }
+    }
+
+    private forward(Socket from, Socket to, int ix) {
+        on_exit to.close();
+        while (True) {
+            binary data = from.recvBinary(0);
+            if (!data) {
+                break;
+            }
+            bool stalled;
+            {
+                AutoLock al(lck);
+                stalled = conns[ix].stalled;
+            }
+            if (!stalled) {
+                to.send(data);
+            }
+        }
+    }
+}
+
 class OracleRecvTimeoutTest inherits QUnit::Test {
     private {
         *string connstr;
@@ -49,6 +141,7 @@ class OracleRecvTimeoutTest inherits QUnit::Test {
             addTestCase("a timed-out call in a transaction loses the transaction", \testTimeoutInTransaction());
             addTestCase("recv-timeout 0 removes the timeout", \testRemoveTimeout());
             addTestCase("a DatasourcePool connection with recv-timeout", \testPool());
+            addTestCase("a timed-out direct path load is discarded", \testBulkLoad());
         }
 
         set_return_value(main());
@@ -227,6 +320,52 @@ class OracleRecvTimeoutTest inherits QUnit::Test {
             "the lost transaction was rolled back, not committed");
         other.rollback();
         assertEq(5, ds.selectRow("select a from " + Table).a);
+    }
+
+    #! a direct path load whose connection timed out ends with it: its rows are not stored, every way of ending the
+    #! load works, and the connection can be used again
+    testBulkLoad() {
+        # connections with a host and a port can be made through the proxy
+        *list<*string> parts = connstr =~ x/^(.*%)([^:{%]+):([0-9]+)([^:]*)$/;
+        if (!parts) {
+            testSkip("the connection string has no host and port");
+        }
+        getTableConnection().rollback();
+        StallProxy proxy(parts[1] + ":" + parts[2]);
+        on_exit proxy.stop();
+        string proxy_connstr = sprintf("%s127.0.0.1:%d%s", parts[0], proxy.port, parts[3]);
+
+        foreach string end in ("discard", "finish", "rows", "close") {
+            Datasource ds(proxy_connstr);
+            assertTrue(ds.bulkLoadBegin(Table, ("A",)), end);
+            ds.setOption("recv-timeout", TimeoutMs);
+            proxy.stall();
+            # enough rows for the client to send them
+            assertThrows("DBI:ORACLE:OCI-ERROR", "ORA-12609", \ds.bulkLoadRows(),
+                {"A": (map $1, xrange(1, 200000))}, end);
+            switch (end) {
+                case "discard":
+                    ds.bulkLoadEnd(False);
+                    break;
+                case "finish":
+                    assertThrows("DBI:ORACLE:DIRECT-PATH-ERROR", "connection was lost", \ds.bulkLoadEnd(), True, end);
+                    break;
+                case "rows":
+                    assertThrows("DBI:ORACLE:DIRECT-PATH-ERROR", "connection was lost", \ds.bulkLoadRows(),
+                        {"A": (1,)}, end);
+                    ds.bulkLoadEnd(False);
+                    break;
+                case "close":
+                    # the transaction of the load ends with the close
+                    assertThrows("DATASOURCE-TRANSACTION-EXCEPTION", \ds.close(), NOTHING, end);
+                    break;
+            }
+            ds.rollback();
+            assertEq(1, ds.selectRow("select 1 n from dual").n, end);
+            ds.rollback();
+        }
+        Datasource ds(connstr);
+        assertEq(0, ds.selectRow("select count(1) c from " + Table).c, "no row is stored");
     }
 
     #! setting 0 removes the timeout from an open connection

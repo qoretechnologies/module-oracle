@@ -2344,6 +2344,9 @@ static void aqqueue_constructor_hash(const QoreStringNode* queueName, const Qore
  * leaves (for example a lock that it did not release or a transaction that it did not end) are released when it
  * returns, as when a thread terminates, and the Qore thread ID (\c gettid()) can differ from one callback to the next.
  *
+ * Each object has a connection of its own; posted and fetched messages are rolled back when it is closed or reset or
+ * the object is deleted, unless @ref AQQueue::commit() is called first (see @ref ora_aq_transactions).
+ *
  * An AQQueue object cannot be used in a child process created with \c fork() after it was created: its session and
  * subscription belong to the parent, and every method raises \c AQQUEUE-FORK-ERROR in the child; when the child
  * destroys the object, the session and the subscription are abandoned without changing the parent's (see
@@ -2389,8 +2392,9 @@ AQQueue::constructor(string queueName, string typeName, hash opts) {
    aqqueue_constructor_hash(queueName, typeName, opts, self, xsink);
 }
 
-//! stops any active subscriptions and destroys the object
-/**
+//! stops any active subscriptions, closes the connection, and destroys the object
+/** Messages that were posted or fetched and not committed with @ref AQQueue::commit() are rolled back (see
+    @ref ora_aq_transactions).
  */
 AQQueue::destructor() {
    priv->destructor(xsink);
@@ -2408,6 +2412,9 @@ AQQueue::copy() {
 //! Post the AQMessage into the queue.
 /** @param msg a AQMessage instance
  *
+ * The message is added to the queue when @ref AQQueue::commit() is called; if the connection is closed or reset or the
+ * object is deleted before that, the post is rolled back (see @ref ora_aq_transactions).
+ *
  * @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
  * \c fork())
  */
@@ -2421,6 +2428,9 @@ nothing AQQueue::post(AQMessage[AQMessagePriv] msg) {
  * The hash/object will use default message properties. Use post() with an
  * AQMessage instance if you need to modify the message defaults.
  *
+ * The message is added to the queue when @ref AQQueue::commit() is called; if the connection is closed or reset or the
+ * object is deleted before that, the post is rolled back (see @ref ora_aq_transactions).
+ *
  * @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
  * \c fork())
  */
@@ -2429,7 +2439,10 @@ nothing AQQueue::post(hash msg) {
 }
 
 //! Get message from queue
-/** @param timeout the timeout in seconds; 0 = no timeout
+/** The message is removed from the queue when @ref AQQueue::commit() is called; if the connection is closed or reset or
+    the object is deleted before that, the message stays in the queue (see @ref ora_aq_transactions).
+
+    @param timeout the timeout in seconds; 0 = no timeout
 
     @retval AQMessage or NOTHING if no message was available in the timeout period
 

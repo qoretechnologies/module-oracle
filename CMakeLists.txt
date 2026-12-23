@@ -1,7 +1,7 @@
 
 cmake_minimum_required(VERSION 3.5...3.31)
 
-project(qore-oracle-module VERSION 3.4.1)
+project(qore-oracle-module VERSION 3.4.2)
 
 option(enable-scu "build as a single compilation unit" ON)
 

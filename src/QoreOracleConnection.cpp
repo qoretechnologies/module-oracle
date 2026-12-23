@@ -448,18 +448,8 @@ QoreOracleConnection::QoreOracleConnection(Datasource &n_ds, ExceptionSink *xsin
       return;
    }
 
-   if (OCIHandleAlloc(*env, (dvoid **) &svchp, OCI_HTYPE_SVCCTX, 0, 0) != OCI_SUCCESS) {
-       xsink->raiseException("DBI:ORACLE:OPEN-ERROR", "failed to allocate service handle for connection");
-       return;
-   }
-
    if (OCIHandleAlloc(*env, (dvoid **) &srvhp, OCI_HTYPE_SERVER, 0, 0) != OCI_SUCCESS) {
        xsink->raiseException("DBI:ORACLE:OPEN-ERROR", "failed to allocate server handle for connection");
-       return;
-   }
-
-   if (OCIHandleAlloc(*env, (dvoid **) &usrhp, OCI_HTYPE_SESSION, 0, 0) != OCI_SUCCESS) {
-       xsink->raiseException("DBI:ORACLE:OPEN-ERROR", "failed to allocate session handle for connection");
        return;
    }
 
@@ -568,6 +558,10 @@ QoreOracleConnection::~QoreOracleConnection() {
        OCIHandleFree(usrhp, (ub4) OCI_HTYPE_SESSION);
    if (svchp)
        OCIHandleFree(svchp, OCI_HTYPE_SVCCTX);
+   for (auto& i : retired_handles) {
+       OCIHandleFree(i.second, OCI_HTYPE_SESSION);
+       OCIHandleFree(i.first, OCI_HTYPE_SVCCTX);
+   }
 }
 
 void QoreOracleConnection::clearCache() {
@@ -804,8 +798,8 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     ds.connectionLost(xsink);
 
     if (can_retry) {
-        // try to reconnect
-        logoff();
+        // The connection is lost. Do not send a rollback or end the session on it.
+        abandonSession();
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
         // check internal reconnect against the datasource's sandbox policies using a clean sink (qore#8669);
@@ -968,6 +962,36 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
    }
 
    int e;
+
+   // An abandoned session was never ended. Reusing its session handle for another login can fail
+   // with ORA-24315. The service context also points at that session, so replace both together.
+   // Statements and a direct path load made on the old session refer to the old handles until they are freed, which
+   // can be after this call (ex: the statement whose execution found the connection lost), so the old handles are
+   // kept until the connection is destroyed.
+   retired_handles.reserve(retired_handles.size() + 1);
+   OCISvcCtx* service = nullptr;
+   OCISession* session = nullptr;
+   if (OCIHandleAlloc(*env, (dvoid **)&service, OCI_HTYPE_SVCCTX, 0, 0) != OCI_SUCCESS) {
+       xsink->raiseException("DBI:ORACLE:OPEN-ERROR", "failed to allocate service handle for connection");
+       return -1;
+   }
+   if (OCIHandleAlloc(*env, (dvoid **)&session, OCI_HTYPE_SESSION, 0, 0) != OCI_SUCCESS) {
+       OCIHandleFree(service, OCI_HTYPE_SVCCTX);
+       xsink->raiseException("DBI:ORACLE:OPEN-ERROR", "failed to allocate session handle for connection");
+       return -1;
+   }
+   if (svchp) {
+#ifdef QDBI_METHOD_BULK_LOAD_BEGIN
+       bulkLoadSessionLost();
+#endif
+       retired_handles.emplace_back(svchp, usrhp);
+   }
+   svchp = service;
+   usrhp = session;
+   if (ocilib_cn) {
+       ocilib_cn->cxt = svchp;
+       ocilib_cn->ses = usrhp;
+   }
 
    // user session login creds.
    e = checkerr(OCIAttrSet(usrhp, OCI_HTYPE_SESSION, (text *)user.c_str(), user.size(), OCI_ATTR_USERNAME, errhp), "QoreOracleConnection::logon() Set username", xsink);
