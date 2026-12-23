@@ -29,7 +29,10 @@
       again on its next use
 
     A lost connection always results in an exception if the operation could not be completed; a commit never
-    reports success for a transaction that was lost.
+    reports success for a transaction that was lost.  This also applies to the messages of an
+    @ref Qore::Oracle::AQQueue "AQQueue" object (see @ref ora_aq_transactions).  Changes made outside of a %Qore
+    transaction and not committed (see @ref ora_uncommitted_changes) are lost without an exception if the driver
+    connects to the server again for the next statement.
 
     A call ended by the connection's receive timeout (the \c "recv-timeout" option; see @ref oracleora_optionsguide) is reported
     with \c ORA-12609; the statement is not executed again, as it can have run on the server, and a transaction in
