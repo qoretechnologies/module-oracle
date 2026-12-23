@@ -28,4 +28,23 @@
     |!Class|!Description
     |Qore::Oracle::AQQueue|Main queue handler
     |Qore::Oracle::AQMessage|Enhanced features for message
+
+    @section ora_aq_transactions Transactions with AQQueue Objects
+
+    An @ref Qore::Oracle::AQQueue "AQQueue" object has a connection of its own.  Messages posted with
+    @ref Qore::Oracle::AQQueue::post() "AQQueue::post()" and messages fetched with
+    @ref Qore::Oracle::AQQueue::getMessage() "AQQueue::getMessage()" are part of the transaction of this connection
+    until @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" or
+    @ref Qore::Oracle::AQQueue::rollback() "AQQueue::rollback()" is called.
+
+    If the connection is closed or reset before that, they are rolled back: the posted messages are not added to the
+    queue, and the fetched messages are not removed from it.  Deleting the object closes its connection, so call
+    @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" first to keep the changes:
+    @code{.py}
+AQQueue queue("MY_QUEUE", "MY_TYPE", "oracle:user/password@db");
+queue.post({"MESSAGE": "text"});
+queue.commit();
+delete queue;
+    @endcode
+    See also @ref ora_uncommitted_changes.
 */

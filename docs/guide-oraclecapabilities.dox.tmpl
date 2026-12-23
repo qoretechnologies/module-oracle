@@ -46,4 +46,17 @@
     Integer, floating-point, and safe \c NUMBER(precision,scale) values are delivered as packed
     dense buffers, including \c decimal128 buffers when the precision and scale fit the fixed-width
     decimal representation; other Oracle data types use the standard columnar conversion path.
+
+    @section ora_uncommitted_changes Uncommitted Changes
+
+    When a connection is closed or reset, all changes that were not committed are rolled back, also if an earlier
+    rollback failed.  A connection is closed for example when its \c Datasource object is closed or deleted.
+
+    This includes changes made outside a %Qore transaction that nothing committed, for example by a PL/SQL block
+    executed with @ref Qore::SQL::Datasource::select() "Datasource::select()": commit them with
+    @ref Qore::SQL::Datasource::commit() "Datasource::commit()" before the connection is closed, or with a \c COMMIT
+    statement in the block.
+
+    An @ref Qore::Oracle::AQQueue "AQQueue" object has a connection of its own, to which the same applies: see
+    @ref ora_aq_transactions.
 */

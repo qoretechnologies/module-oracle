@@ -8,6 +8,7 @@
     - closing or resetting a connection rolls back uncommitted changes, also after a failed rollback; before, the
       Oracle client committed them.  This includes changes made outside a %Qore transaction and not committed, for
       example by a PL/SQL block executed with \c Datasource::select() or by \c AQQueue::post(): commit them explicitly
+      (see @ref ora_uncommitted_changes and @ref ora_aq_transactions)
 
     @section oracle3_4_1 oracle Driver Version 3.4.1
     - fixed the driver's own reconnect of a lost connection not being checked against the sandbox: in a %Qore version
