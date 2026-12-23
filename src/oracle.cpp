@@ -276,16 +276,19 @@ static QoreValue oracle_exec_raw(Datasource* ds, const QoreString* qstr, Excepti
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
 static int oracle_bulk_load_begin(Datasource* ds, const QoreString* table, const QoreListNode* columns,
         const QoreHashNode* options, ExceptionSink* xsink) {
+    QoreOracleCallGuard cg(ds, xsink);
     QoreOracleConnection& conn = ds->getPrivateDataRef<QoreOracleConnection>();
     return conn.bulkLoadBegin(table, columns, options, xsink);
 }
 
 static int oracle_bulk_load_rows(Datasource* ds, const QoreHashNode* rows, ExceptionSink* xsink) {
+    QoreOracleCallGuard cg(ds, xsink);
     QoreOracleConnection& conn = ds->getPrivateDataRef<QoreOracleConnection>();
     return conn.bulkLoadRows(rows, xsink);
 }
 
 static int oracle_bulk_load_end(Datasource* ds, bool success, ExceptionSink* xsink) {
+    QoreOracleCallGuard cg(ds, xsink);
     QoreOracleConnection& conn = ds->getPrivateDataRef<QoreOracleConnection>();
     return conn.bulkLoadEnd(success, xsink);
 }

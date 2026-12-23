@@ -4,6 +4,9 @@
 
     @tableofcontents
 
+    @section oracle3_4_3 oracle Driver Version 3.4.3
+    - fixed a possible crash when the connection was lost in a direct path load
+
     @section oracle3_4_2 oracle Driver Version 3.4.2
     - closing or resetting a connection rolls back uncommitted changes, also after a failed rollback; before, the
       Oracle client committed them.  This includes changes made outside a %Qore transaction and not committed, for
