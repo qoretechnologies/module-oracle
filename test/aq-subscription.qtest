@@ -200,6 +200,8 @@ auto sub run(code c, ...) {
         addTestCase("a subscription is started while onAsyncMessage() waits for the lock of its queue",
             \testStartWhileCallbackWaits());
         addTestCase("onAsyncMessage() stops its own subscription", \testStopInCallback());
+        addTestCase("a subscription continues after a commit or rollback that finds the connection lost",
+            \testLostInCall());
         addTestCase("the temporary user of the lost-subscription cases has a queue of its own",
             \testLostUserIsolated());
         addTestCase("a temporary user that a test left behind is dropped, and one in use is not",
@@ -579,6 +581,46 @@ auto sub run(code c, ...) {
         lostTest(getSandboxed(), "FILESYSTEM-ACCESS-DENIED");
     }
 
+    #! kills the session of the subscription of the temporary user
+    private killSubscriber(Datasource sys) {
+        list<hash<auto>> sessions = sys.selectRows("select sid, serial# as serial from v$session where username = %v "
+            "and module = %v and status != 'KILLED'", lost_user, "Qore AQ Queue: " + QueueName);
+        assertEq(1, sessions.size(), "the session of the subscription");
+        foreach hash<auto> s in (sessions) {
+            sys.exec(sprintf("alter system kill session '%d,%d' immediate", s.sid, s.serial));
+        }
+    }
+
+    # commit() or rollback() finds the session of a subscribed queue killed; the next call makes the connection again
+    # and restores the subscription
+    testLostInCall() {
+        checkLostUser();
+        Datasource sys = getSys();
+        Queue events();
+        EventSubscriber q(QueueName, TypeName, lost_connstr, events);
+        on_exit delete q;
+        q.startSubscription();
+        on_exit q.stopSubscription();
+        foreach code c in (\q.commit(), \q.rollback()) {
+            string label = sprintf("call %d", $# + 1);
+            *hash<ExceptionInfo> ex;
+            while (!ex) {
+                killSubscriber(sys);
+                try {
+                    c();
+                    # the watchdog made the connection again between the two calls
+                } catch (hash<ExceptionInfo> ex0) {
+                    ex = ex0;
+                }
+            }
+            assertRegex("ORA-", ex.desc, label);
+            q.rollback();
+            post(lost_ds);
+            assertEq("message", events.get(CallbackTimeout), label);
+            assertEq("dequeued", events.get(CallbackTimeout), label);
+        }
+    }
+
     #! the subscription's session is killed, and the account is locked so that the subscription cannot be restored
     /** @param p the sandboxed Program that starts the subscription, if any
         @param expected the result of reading the file in the subscription's callbacks
@@ -618,12 +660,7 @@ auto sub run(code c, ...) {
 
         # the subscription's session is lost, and it cannot be restored while the account is locked
         sys.exec("alter user " + user + " account lock");
-        list<hash<auto>> sessions = sys.selectRows("select sid, serial# as serial from v$session where username = %v "
-            "and module = %v", user, "Qore AQ Queue: " + QueueName);
-        assertEq(1, sessions.size(), "the session of the subscription");
-        foreach hash<auto> s in (sessions) {
-            sys.exec(sprintf("alter system kill session '%d,%d' immediate", s.sid, s.serial));
-        }
+        killSubscriber(sys);
 
         hash<auto> lost = getResult(results, "lost");
         assertEq(expected, lost.read, "onSubscriptionLost()");

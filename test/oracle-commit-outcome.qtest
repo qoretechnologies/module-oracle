@@ -172,6 +172,9 @@ public class OracleCommitOutcomeTest inherits QUnit::Test {
         #! the names of the test's objects
         string table;
         string table2;
+        string queue;
+        string queue_table;
+        string queue_type;
 
         const Key = "commit_outcome_unknown";
     }
@@ -184,6 +187,10 @@ public class OracleCommitOutcomeTest inherits QUnit::Test {
         string id = get_random_string(12).lwr();
         table = "qore_co_" + id;
         table2 = "qore_cx_" + id;
+        # AQQueue takes the names in upper case
+        queue = ("qore_cq_" + id).upr();
+        queue_table = ("qore_ct_" + id).upr();
+        queue_type = ("qore_cm_" + id).upr();
 
         addTestCase("commit", \testCommit());
         addTestCase("rollback", \testRollback());
@@ -196,6 +203,7 @@ public class OracleCommitOutcomeTest inherits QUnit::Test {
         addTestCase("statements that do not commit", \testNoCommit());
         addTestCase("server errors", \testServerErrors());
         addTestCase("receive timeout", \testReceiveTimeout());
+        addTestCase("AQ queue", \testQueue());
         addTestCase("no new connection", \testNoReconnect());
         addTestCase("direct path load", \testBulkLoad());
         addTestCase("rows of a direct path load", \testBulkLoadRows());
@@ -562,6 +570,82 @@ public class OracleCommitOutcomeTest inherits QUnit::Test {
     }
 
     #! the connection is lost while rows are sent: nothing is committed
+    #! AQQueue::commit(); the queue has a connection of its own
+    testQueue() {
+        on_exit dropQueue();
+        try {
+            check.exec("create type " + queue_type + " as object (code number, text varchar2(100))");
+            check.exec(sprintf("begin dbms_aqadm.create_queue_table(queue_table => '%s', queue_payload_type => '%s'); "
+                "dbms_aqadm.create_queue(queue_name => '%s', queue_table => '%s'); "
+                "dbms_aqadm.start_queue(queue_name => '%s'); end;", queue_table, queue_type, queue, queue_table,
+                queue));
+        } catch (hash<ExceptionInfo> ex) {
+            check.rollback();
+            testSkip("the queue cannot be created: " + ((ex.desc =~ x/\b(ORA-[0-9]+)\b/)[0] ?? ex.err));
+        }
+        CutProxy proxy = getProxy();
+        on_exit proxy.stop();
+        AQQueue q(queue, queue_type, sprintf("%s127.0.0.1:%d%s", parts[0], proxy.port, parts[3]));
+        int messages = 0;
+        foreach CutMode mode in (CutMode::Before, CutMode::After) {
+            string label = sprintf("cut %y", mode);
+            q.post(bindOracleObject(queue_type, {"CODE": 1, "TEXT": label}));
+            proxy.cut(mode);
+            checkMark(getError(\q.commit(), label), True, label);
+            if (mode == CutMode::After) {
+                ++messages;
+            }
+            assertEq(messages, countMessages(), label);
+            # the queue can be used again
+            q.post(bindOracleObject(queue_type, {"CODE": 2, "TEXT": label}));
+            q.commit();
+            assertEq(++messages, countMessages(), label + ": used again");
+        }
+        # nothing is committed by a rollback
+        q.post(bindOracleObject(queue_type, {"CODE": 3, "TEXT": "rollback"}));
+        proxy.cut(CutMode::After);
+        checkMark(getError(\q.rollback(), "rollback"), False, "rollback");
+        assertEq(messages, countMessages(), "rollback");
+
+        # the receive timeout ends the call and the connection
+        CutProxy proxy1 = getProxy();
+        on_exit proxy1.stop();
+        AQQueue q1(queue, queue_type, sprintf("%s127.0.0.1:%d{recv-timeout=1000%s", parts[0], proxy1.port,
+            parts[3] ? "," + parts[3].substr(1) : "}"));
+        q1.post(bindOracleObject(queue_type, {"CODE": 4, "TEXT": "timeout"}));
+        proxy1.cut(CutMode::Discard);
+        hash<ExceptionInfo> ex = getError(\q1.commit(), "receive timeout");
+        assertRegex("ORA-12609", ex.desc);
+        checkMark(ex, True, "receive timeout");
+        assertEq(++messages, countMessages(), "receive timeout");
+        q1.post(bindOracleObject(queue_type, {"CODE": 5, "TEXT": "timeout"}));
+        q1.commit();
+        assertEq(++messages, countMessages(), "receive timeout: used again");
+    }
+
+    #! returns the number of committed messages in the queue
+    private int countMessages() {
+        on_exit check.rollback();
+        return check.selectRow("select count(1) c from " + queue_table).c;
+    }
+
+    #! drops the queue, its table and its type, if they exist
+    private dropQueue() {
+        foreach string sql in (
+            sprintf("begin dbms_aqadm.stop_queue(queue_name => '%s'); dbms_aqadm.drop_queue(queue_name => '%s'); end;",
+                queue, queue),
+            sprintf("begin dbms_aqadm.drop_queue_table(queue_table => '%s', force => true); end;", queue_table),
+            "drop type " + queue_type + " force",
+        ) {
+            try {
+                check.exec(sql);
+            } catch (hash<ExceptionInfo> ex) {
+                # it was not created
+            }
+        }
+        check.commit();
+    }
+
     testBulkLoadRows() {
         CutProxy proxy = getProxy();
         on_exit proxy.stop();

@@ -397,6 +397,14 @@ public:
         return lost;
     }
 
+    //! A lost connection is neither closed nor made again by the call that finds it lost
+    /** Set by an owner that keeps handles of the session (see AQQueuePriv): they must be freed before the connection
+        is closed.  The owner checks isLost() before it uses the connection again.
+    */
+    DLLLOCAL void setOwnerReconnects() {
+        owner_reconnects = true;
+    }
+
     //! closes the datasource of a lost connection that could not be made again
     /** In a driver call that holds statements on the stack (see QoreOracleCallGuard), the connection is closed when
         the call ends, after the statements have freed their handles: closing it deletes this object and frees the
@@ -764,6 +772,9 @@ protected:
 
     //! true while the server connection is lost and has not been made again (see isLost())
     bool lost = false;
+
+    //! true if the object that made the connection closes it after a loss (see setOwnerReconnects())
+    bool owner_reconnects = false;
 
     //! frees the state of all registered statements; reset() deregisters each statement
     DLLLOCAL void resetStatements(ExceptionSink* xsink);

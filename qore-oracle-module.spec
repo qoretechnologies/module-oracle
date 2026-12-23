@@ -148,6 +148,7 @@ python3 -B -W error test/test_aq_notify_registry.py -v
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 3.4.3-1
 - Report commits with an unknown outcome after a lost connection.
 - Fix a possible crash when the connection is lost in a direct path load.
+- Fix a crash when an AQQueue object is used after its commit or rollback found the connection lost.
 
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 3.4.2-1
 - Prevent a failed rollback from committing pending changes on disconnect.

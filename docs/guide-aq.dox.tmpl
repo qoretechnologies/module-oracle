@@ -47,4 +47,9 @@ queue.commit();
 delete queue;
     @endcode
     See also @ref ora_uncommitted_changes.
+
+    If the connection is lost, the posted and fetched messages that were not committed are rolled back, too.  If
+    @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" finds it lost, the server may have committed them: see
+    @ref ora_commit_outcome.  After a commit or rollback that finds the connection lost, the next call makes a new
+    connection.
 */

@@ -10,6 +10,8 @@
       executed again on a new session (see @ref ora_commit_outcome)
       (<a href="https://github.com/qoretechnologies/qore/issues/9796">qore#9796</a>)
     - fixed a possible crash when the connection was lost in a direct path load
+    - fixed a crash when an @ref Qore::Oracle::AQQueue "AQQueue" object was used or deleted after its commit or
+      rollback found the connection lost
 
     @section oracle3_4_2 oracle Driver Version 3.4.2
     - closing or resetting a connection rolls back uncommitted changes, also after a failed rollback; before, the

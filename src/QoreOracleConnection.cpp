@@ -789,6 +789,11 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the receive timeout of the connection to the "
                 "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
+        if (owner_reconnects) {
+            // the session cannot be used again: it is not ended when the owner closes the connection
+            lost = true;
+            return false;
+        }
         clearStatements(nullptr, xsink);
         ds.connectionLost(xsink);
         // the connection is closed without ending the session: ending it (OCISessionEnd()) asks the server to end the
@@ -855,6 +860,11 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
             "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
             msg.c_str());
+    }
+
+    if (owner_reconnects) {
+        doException(who, errbuf, errcode, xsink);
+        return false;
     }
 
     // free the session state of the statements while the driver-specific context data is still present
