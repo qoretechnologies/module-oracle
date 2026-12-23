@@ -259,6 +259,21 @@ class SessionKillTest inherits QUnit::Test {
         assertRegex(LostConnectionRegex, ex.desc);
     }
 
+    #! asserts the error of a commit or rollback on a lost connection
+    /** Qore 3.0 and later keep the transaction visible to the driver until its commit() or rollback() returns
+        (qore#9575), so the driver reports a connection lost in a transaction, followed by the Oracle error; with
+        earlier versions the driver sees no transaction and raises only the Oracle error
+    */
+    private assertLostTransactionEnd(hash<ExceptionInfo> ex) {
+        if (Qore::VersionMajor < 3) {
+            assertLostConnection(ex);
+            return;
+        }
+        assertLostConnection(ex, "DBI:ORACLE:TRANSACTION-ERROR");
+        assertEq(NT_HASH, ex.next.typeCode());
+        assertLostConnection(ex.next);
+    }
+
     #! asserts that the datasource is usable
     private assertUsable(Datasource ds) {
         assertEq(1, ds.selectRow("select 1 one from dual").one.toInt());
@@ -359,7 +374,7 @@ class SessionKillTest inherits QUnit::Test {
             ds.commit();
             assertTrue(False, "commit after kill did not raise an exception");
         } catch (hash<ExceptionInfo> ex) {
-            assertLostConnection(ex);
+            assertLostTransactionEnd(ex);
         }
         assertEq(0, getCount(ds, 7));
         assertUsable(ds);
@@ -375,7 +390,7 @@ class SessionKillTest inherits QUnit::Test {
             ds.rollback();
             assertTrue(False, "rollback after kill did not raise an exception");
         } catch (hash<ExceptionInfo> ex) {
-            assertLostConnection(ex);
+            assertLostTransactionEnd(ex);
         }
         assertEq(0, getCount(ds, 8));
         assertUsable(ds);

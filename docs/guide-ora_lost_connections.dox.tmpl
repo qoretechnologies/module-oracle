@@ -15,9 +15,16 @@
     - <b>in a transaction</b>: the transaction is lost; the driver connects to the server again and raises a
       \c DBI:ORACLE:TRANSACTION-ERROR exception whose description includes the original Oracle error; the application
       must roll back and restart the transaction
-    - <b>operations that cannot be executed again</b> (ex: commit, rollback, fetching from an open statement, or
-      creating a temporary LOB for a bind value): the lost connection error is raised (ex: \c ORA-00028,
-      \c ORA-03113, or \c ORA-03135), and the \c Datasource is closed and is opened again on its next use
+    - <b>commit and rollback</b>: they are not executed again; with %Qore 3.0 and later, the driver raises a
+      \c DBI:ORACLE:TRANSACTION-ERROR exception whose description includes the original Oracle error, followed by the
+      lost connection error (with earlier versions, only the lost connection error is raised), and the
+      \c Datasource is closed and is opened again on its next use.  If the connection is lost during a commit, the
+      server can have committed the transaction before the connection was lost, whatever the description says:
+      check this before the transaction is executed again, unless it can safely be executed twice
+    - <b>other operations that cannot be executed again</b> (ex: fetching from an open statement, or creating a temporary LOB
+      for a bind value): the lost connection error is raised (ex: \c ORA-00028, \c ORA-03113, or \c ORA-03135), after a
+      \c DBI:ORACLE:TRANSACTION-ERROR exception if a transaction was lost, and the \c Datasource is closed and is
+      opened again on its next use
     - <b>if the connection cannot be made again</b>: the lost connection error is raised, followed by the error raised
       when connecting again (ex: \c ORA-28000 for a locked account), and the \c Datasource is closed and is opened
       again on its next use
