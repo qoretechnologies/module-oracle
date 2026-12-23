@@ -703,6 +703,10 @@ public:
 
     int terminate(bool success, ExceptionSink* xsink) {
         bool cleanup_ok = true;
+        if (conn.isLost()) {
+            // the server discarded the load with the session
+            prepared = false;
+        }
         if (!prepared && success) {
             raiseSessionLost(xsink);
             cleanup_ok = false;
@@ -712,16 +716,26 @@ public:
                 success = false;
                 cleanup_ok = false;
             }
+            // the service context is another one if the connection is made again; the old handle is kept until the
+            // connection is destroyed, so the new one cannot have its address
+            const OCISvcCtx* svchp = conn.svchp;
             sword rc;
             {
                 QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
                 rc = success ? OCIDirPathFinish(ctx, conn.errhp) : OCIDirPathAbort(ctx, conn.errhp);
             }
             prepared = false;
+            // OCIDirPathFinish() commits the rows
+            OracleCommitCall call(success ? OracleCommitKind::Commit : OracleCommitKind::None);
             if (conn.checkerr(rc, success ? "QoreOracleBulkLoadState::terminate() OCIDirPathFinish"
-                                         : "QoreOracleBulkLoadState::terminate() OCIDirPathAbort", xsink)) {
+                                         : "QoreOracleBulkLoadState::terminate() OCIDirPathAbort", xsink, nullptr,
+                    &call)) {
+                if (call.unknown) {
+                    QoreOracleConnection::markCommitOutcomeUnknown(xsink);
+                }
                 cleanup_ok = false;
-                if (success) {
+                // a lost session has no load to abort
+                if (success && !conn.isLost() && conn.svchp == svchp) {
                     OCIDirPathAbort(ctx, conn.errhp);
                 }
             }

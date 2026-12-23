@@ -215,6 +215,33 @@ class QoreOracleBulkLoadState;
 //! Records that the Oracle client is used in this process (see oracle.cpp)
 DLLLOCAL void oracle_client_init();
 
+//! if an OCI call can commit the transaction
+enum class OracleCommitKind : unsigned char {
+    //! the call never commits
+    None,
+    //! the call can commit: DDL, PL/SQL, or a statement whose type is not known
+    Possible,
+    //! the call is a commit
+    Commit,
+};
+
+//! an OCI call that can commit and whether the server's answer to it was lost (qore#9796)
+struct OracleCommitCall {
+    const OracleCommitKind kind;
+    //! true if it is not known whether the call committed
+    bool unknown = false;
+
+    DLLLOCAL explicit OracleCommitCall(OracleCommitKind kind) : kind(kind) {
+    }
+
+    //! the server can have executed the call, but its answer is not known
+    DLLLOCAL void setUnknown() {
+        if (kind != OracleCommitKind::None) {
+            unknown = true;
+        }
+    }
+};
+
 class QoreOracleConnection {
 public:
     QoreOracleEnvironment env;
@@ -285,7 +312,13 @@ public:
         return getpid() != pid;
     }
 
-    DLLLOCAL int checkerr(sword status, const char *query_name, ExceptionSink* xsink, bool* retry = nullptr);
+    DLLLOCAL int checkerr(sword status, const char *query_name, ExceptionSink* xsink, bool* retry = nullptr,
+            OracleCommitCall* call = nullptr);
+
+    //! sets \c commit_outcome_unknown in the argument of all exceptions raised, including chained ones
+    /** It uses no connection: the connection can have been closed and deleted when the error was handled.
+    */
+    DLLLOCAL static void markCommitOutcomeUnknown(ExceptionSink* xsink);
 
     //! handles the OCI statuses that need no connection: all but OCI_ERROR and OCI_SUCCESS_WITH_INFO
     /** Used by checkerr(); raises the driver's exception for the status, whose description does not name the
@@ -347,12 +380,14 @@ public:
         operation if the return value is true
         @param stmt the statement being executed, if any; if the connection is made again, the statement is prepared
         and bound again on the new session, as are all registered statements
+        @param call if the call can commit, whether its outcome is unknown is set here; the caller marks the
+        exceptions with markCommitOutcomeUnknown()
 
         @return true if the connection was lost and has been made again, and the operation can be retried; false if
         an exception has been raised
     */
     DLLLOCAL bool handleError(ExceptionSink* xsink, const char* who, bool can_retry,
-            QorePreparedStatement* stmt = nullptr);
+            QorePreparedStatement* stmt = nullptr, OracleCommitCall* call = nullptr);
 
     //! returns true if the server connection has been lost and has not been made again
     /** session resources (like temporary LOBs) cannot be freed in this state; the server released them when the
@@ -360,6 +395,14 @@ public:
     */
     DLLLOCAL bool isLost() const {
         return lost;
+    }
+
+    //! A lost connection is neither closed nor made again by the call that finds it lost
+    /** Set by an owner that keeps handles of the session (see AQQueuePriv): they must be freed before the connection
+        is closed.  The owner checks isLost() before it uses the connection again.
+    */
+    DLLLOCAL void setOwnerReconnects() {
+        owner_reconnects = true;
     }
 
     //! closes the datasource of a lost connection that could not be made again
@@ -729,6 +772,9 @@ protected:
 
     //! true while the server connection is lost and has not been made again (see isLost())
     bool lost = false;
+
+    //! true if the object that made the connection closes it after a loss (see setOwnerReconnects())
+    bool owner_reconnects = false;
 
     //! frees the state of all registered statements; reset() deregisters each statement
     DLLLOCAL void resetStatements(ExceptionSink* xsink);

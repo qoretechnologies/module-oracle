@@ -4,6 +4,22 @@
 
     @tableofcontents
 
+    @section oracle3_4_3 oracle Driver Version 3.4.3
+    - if the connection is lost in a call that can commit, the exceptions have the key \c commit_outcome_unknown in
+      their \c arg hash, as the server may have committed; a \c COMMIT executed as an SQL statement is no longer
+      executed again on a new session, and the \c Datasource is closed and is opened again on its next use (see
+      @ref ora_commit_outcome)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9796">qore#9796</a>)
+    - fixed a possible crash when the connection was lost in a direct path load
+    - fixed a crash when an @ref Qore::Oracle::AQQueue "AQQueue" object was used or deleted after its commit or
+      rollback found the connection lost
+    - an @ref Qore::Oracle::AQQueue "AQQueue" object raises \c DBI:ORACLE:TRANSACTION-ERROR if messages that were not
+      committed were lost with the connection; before, the connection was made again without an error, and the next
+      commit reported success (see @ref ora_aq_transactions)
+      (<a href="https://github.com/qoretechnologies/qore/issues/9856">qore#9856</a>)
+    - @ref Qore::Oracle::AQQueue::getMessage() "AQQueue::getMessage()" keeps its timeout if the connection is lost and
+      made again in the call; before, it waited without a limit
+
     @section oracle3_4_2 oracle Driver Version 3.4.2
     - closing or resetting a connection rolls back uncommitted changes, also after a failed rollback; before, the
       Oracle client committed them.  This includes changes made outside a %Qore transaction and not committed, for

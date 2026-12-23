@@ -241,6 +241,11 @@ private:
 
    bool m_hasSubscription, valid;
 
+   //! true if messages were posted or fetched in the current transaction
+   bool m_uncommitted = false;
+   //! true if the connection was lost and made again with such messages, and the caller has not been told yet
+   bool m_transaction_lost = false;
+
    //! the object; written under m_sandbox_lock too, as the Oracle client's notification thread reads it
    QoreObject *m_self = nullptr;
    //! The pending notification owns both its weak object reference and its restore failure.
@@ -270,6 +275,26 @@ private:
    //! Abandons the queue's session and subscription in a child process created with fork(); see isForkedChild()
    DLLLOCAL void abandon();
    DLLLOCAL int checkValidUnlocked(const char* m, ExceptionSink* xsink);
+   //! Raises an exception if messages that were not committed were lost with the connection
+   /** @param m the name of the method that is not executed
+       @param cause the error of the lost connection, if known
+       @param xsink for the exception
+
+       @return -1 if the exception was raised, 0 if not; it is raised once for each lost transaction
+   */
+   DLLLOCAL int checkTransactionUnlocked(const char* m, const char* cause, ExceptionSink* xsink);
+   //! Ends the transaction: its messages were committed or rolled back, or the caller was told that it is lost
+   DLLLOCAL void endTransactionUnlocked() {
+      m_uncommitted = false;
+      m_transaction_lost = false;
+   }
+   //! Notes that the connection is made again; the transaction of the lost connection was rolled back by the server
+   DLLLOCAL void noteReconnectUnlocked() {
+      if (m_uncommitted) {
+         m_uncommitted = false;
+         m_transaction_lost = true;
+      }
+   }
    DLLLOCAL int reconnectUnlocked(ExceptionSink* xsink);
    DLLLOCAL int reconnectSubscriptionUnlocked(ExceptionSink* xsink);
    //! Stops the subscription; releases the subscription's callback thread ID if release_callback_thread is true

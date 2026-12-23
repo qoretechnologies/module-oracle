@@ -42,9 +42,21 @@
     @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" first to keep the changes:
     @code{.py}
 AQQueue queue("MY_QUEUE", "MY_TYPE", "oracle:user/password@db");
-queue.post({"MESSAGE": "text"});
+queue.post(bindOracleObject("MY_TYPE", {"MESSAGE": "text"}));
 queue.commit();
 delete queue;
     @endcode
     See also @ref ora_uncommitted_changes.
+
+    If the connection is lost, the posted and fetched messages that were not committed are rolled back, too.  If
+    @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" finds it lost, the server may have committed them: see
+    @ref ora_commit_outcome.  After a commit or rollback that finds the connection lost, the next call makes a new
+    connection.
+
+    @ref Qore::Oracle::AQQueue::getMessage() "AQQueue::getMessage()" and the regular check of a subscription make a
+    lost connection again.  If messages were posted or fetched before and not committed, \c getMessage() raises
+    \c DBI:ORACLE:TRANSACTION-ERROR then; after the check of a subscription, the next call of \c post(),
+    \c getMessage() or \c commit() raises it.  It is raised once and the call is not executed; post the
+    messages again after it.  Fetched messages that were not committed are in the queue again and are returned by the
+    next calls of \c getMessage().
 */

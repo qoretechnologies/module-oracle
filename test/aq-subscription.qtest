@@ -200,6 +200,12 @@ auto sub run(code c, ...) {
         addTestCase("a subscription is started while onAsyncMessage() waits for the lock of its queue",
             \testStartWhileCallbackWaits());
         addTestCase("onAsyncMessage() stops its own subscription", \testStopInCallback());
+        addTestCase("a subscription continues after a commit or rollback that finds the connection lost",
+            \testLostInCall());
+        addTestCase("messages that are not committed are not lost without an error", \testLostTransaction());
+        addTestCase("a lost transaction is reported after the watchdog made the connection again",
+            \testLostTransactionWatchdog());
+        addTestCase("getMessage() keeps its timeout on a new connection", \testLostTimeout());
         addTestCase("the temporary user of the lost-subscription cases has a queue of its own",
             \testLostUserIsolated());
         addTestCase("a temporary user that a test left behind is dropped, and one in use is not",
@@ -579,6 +585,190 @@ auto sub run(code c, ...) {
         lostTest(getSandboxed(), "FILESYSTEM-ACCESS-DENIED");
     }
 
+    #! kills the session of the subscription of the temporary user
+    private killSubscriber(Datasource sys) {
+        list<hash<auto>> sessions = sys.selectRows("select sid, serial# as serial from v$session where username = %v "
+            "and module = %v and status != 'KILLED'", lost_user, "Qore AQ Queue: " + QueueName);
+        assertEq(1, sessions.size(), "the session of the subscription");
+        foreach hash<auto> s in (sessions) {
+            sys.exec(sprintf("alter system kill session '%d,%d' immediate", s.sid, s.serial));
+        }
+    }
+
+    # commit() or rollback() finds the session of a subscribed queue killed; the next call makes the connection again
+    # and restores the subscription
+    testLostInCall() {
+        checkLostUser();
+        Datasource sys = getSys();
+        Queue events();
+        EventSubscriber q(QueueName, TypeName, lost_connstr, events);
+        on_exit delete q;
+        q.startSubscription();
+        on_exit q.stopSubscription();
+        foreach code c in (\q.commit(), \q.rollback()) {
+            string label = sprintf("call %d", $# + 1);
+            *hash<ExceptionInfo> ex;
+            while (!ex) {
+                killSubscriber(sys);
+                try {
+                    c();
+                    # the watchdog made the connection again between the two calls
+                } catch (hash<ExceptionInfo> ex0) {
+                    ex = ex0;
+                }
+            }
+            assertRegex("ORA-", ex.desc, label);
+            q.rollback();
+            post(lost_ds);
+            assertEq("message", events.get(CallbackTimeout), label);
+            assertEq("dequeued", events.get(CallbackTimeout), label);
+        }
+    }
+
+    private postTo(AQQueue q, string text) {
+        q.post(bindOracleObject(TypeName, {"CODE": 7, "TEXT": text}));
+    }
+
+    #! removes all messages from the queue of the temporary user and returns their number
+    private int drain() {
+        AQQueue q(QueueName, TypeName, lost_connstr);
+        on_exit delete q;
+        int count = 0;
+        while (q.getMessage(1)) {
+            ++count;
+        }
+        q.commit();
+        return count;
+    }
+
+    # the session is killed with a posted or a fetched message that is not committed
+    testLostTransaction() {
+        checkLostUser();
+        Datasource sys = getSys();
+        drain();
+        AQQueue q(QueueName, TypeName, lost_connstr);
+        on_exit delete q;
+
+        # a message posted as a hash or as an object
+        foreach bool as_object in (False, True) {
+            string label = "posted: " + (as_object ? "AQMessage" : "hash");
+            if (as_object) {
+                q.post(new AQMessage(bindOracleObject(TypeName, {"CODE": 7, "TEXT": "object"})));
+            } else {
+                postTo(q, "hash");
+            }
+            killSubscriber(sys);
+            assertThrows("DBI:ORACLE:TRANSACTION-ERROR", "getMessage.*rolled back: .*ORA-", \q.getMessage(), 1);
+            # reported once; the queue can be used, and the message was not posted
+            assertNothing(q.getMessage(1), label);
+            q.commit();
+            assertEq(0, drain(), label);
+        }
+
+        # a fetched message stays in the queue
+        post(lost_ds);
+        assertTrue(exists q.getMessage(5), "fetched");
+        killSubscriber(sys);
+        assertThrows("DBI:ORACLE:TRANSACTION-ERROR", "getMessage.*rolled back: .*ORA-", \q.getMessage(), 1);
+        assertTrue(exists q.getMessage(5), "fetched again");
+        q.commit();
+        assertEq(0, drain(), "fetched");
+
+        # the transaction ends with a commit or rollback: nothing is lost with the connection afterwards
+        foreach code c in (\q.commit(), \q.rollback()) {
+            postTo(q, "ended");
+            c();
+            killSubscriber(sys);
+            assertEq(!$#, exists q.getMessage(1), sprintf("ended %d", $#));
+            q.commit();
+        }
+        assertEq(0, drain(), "ended");
+
+        # a post that finds the connection lost: the commit does not report success for the message posted before
+        postTo(q, "before");
+        killSubscriber(sys);
+        assertThrows("ORA-", sub () {
+            try {
+                postTo(q, "not posted");
+            } catch (hash<ExceptionInfo> ex) {
+                throw ex.desc =~ /ORA-/ ? "ORA-" : ex.err, ex.desc;
+            }
+        });
+        assertThrows("DBI:ORACLE:OCI-ERROR", "ORA-", \q.commit());
+        q.commit();
+        assertEq(0, drain(), "post");
+
+        # a commit that finds the connection lost reports it itself; the next call does not report it again
+        postTo(q, "commit");
+        killSubscriber(sys);
+        assertThrows("DBI:ORACLE:OCI-ERROR", "ORA-", \q.commit());
+        assertNothing(q.getMessage(1), "commit");
+        postTo(q, "after");
+        q.commit();
+        assertEq(1, drain(), "after");
+    }
+
+    # the watchdog makes the connection of a subscription again: the next call reports the transaction that was lost
+    testLostTransactionWatchdog() {
+        checkLostUser();
+        if (!exists_function("dbg_aq_check_now")) {
+            testSkip("the test needs a debug build of the module (Qore::Oracle::dbg_aq_check_now() is missing)");
+        }
+        Datasource sys = getSys();
+        drain();
+        Queue events();
+        EventSubscriber q(QueueName, TypeName, lost_connstr, events);
+        on_exit delete q;
+        q.startSubscription();
+        on_exit q.stopSubscription();
+        hash<string, code> calls = {
+            "post": sub () { postTo(q, "next"); },
+            "getMessage": sub () { q.getMessage(1); },
+            "commit": sub () { q.commit(); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            postTo(q, "lost");
+            killSubscriber(sys);
+            call_function("Qore::Oracle::dbg_aq_check_now");
+            assertThrows("DBI:ORACLE:TRANSACTION-ERROR", i.key + ".*rolled back", i.value);
+            q.commit();
+            # rollback() ends the transaction that was lost
+            postTo(q, "lost");
+            killSubscriber(sys);
+            call_function("Qore::Oracle::dbg_aq_check_now");
+            q.rollback();
+            q.commit();
+        }
+        assertEq(0, drain(), "no message was posted");
+        # the subscription continues
+        post(lost_ds);
+        assertEq("message", events.get(CallbackTimeout));
+        assertEq("dequeued", events.get(CallbackTimeout));
+    }
+
+    testLostTimeout() {
+        checkLostUser();
+        Datasource sys = getSys();
+        drain();
+        AQQueue q(QueueName, TypeName, lost_connstr);
+        on_exit delete q;
+        assertNothing(q.getMessage(1));
+        q.commit();
+        killSubscriber(sys);
+        # another thread ends a wait without a limit with a message
+        Counter done(1);
+        Counter ended(1);
+        background sub () {
+            on_exit ended.dec();
+            if (done.waitForZero(60s)) {
+                post(lost_ds);
+            }
+        }();
+        on_exit ended.waitForZero();
+        on_exit done.dec();
+        assertNothing(q.getMessage(2), "the call ends without a message");
+    }
+
     #! the subscription's session is killed, and the account is locked so that the subscription cannot be restored
     /** @param p the sandboxed Program that starts the subscription, if any
         @param expected the result of reading the file in the subscription's callbacks
@@ -618,12 +808,7 @@ auto sub run(code c, ...) {
 
         # the subscription's session is lost, and it cannot be restored while the account is locked
         sys.exec("alter user " + user + " account lock");
-        list<hash<auto>> sessions = sys.selectRows("select sid, serial# as serial from v$session where username = %v "
-            "and module = %v", user, "Qore AQ Queue: " + QueueName);
-        assertEq(1, sessions.size(), "the session of the subscription");
-        foreach hash<auto> s in (sessions) {
-            sys.exec(sprintf("alter system kill session '%d,%d' immediate", s.sid, s.serial));
-        }
+        killSubscriber(sys);
 
         hash<auto> lost = getResult(results, "lost");
         assertEq(expected, lost.read, "onSubscriptionLost()");

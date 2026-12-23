@@ -102,6 +102,13 @@ protected:
         fetch_done = false,
         fetch_complete = false,
         fetch_warned = false;
+    //! if the prepared statement can commit
+    OracleCommitKind commit_kind = OracleCommitKind::Possible;
+
+    //! returns if a statement of the given type (OCI_ATTR_STMT_TYPE) can commit
+    /** The type is set by the client when the statement is prepared.
+    */
+    DLLLOCAL static OracleCommitKind getCommitKind(ub2 stype, const char* sql);
 
     DLLLOCAL int setPrefetch(ExceptionSink* xsink, int rows = PREFETCH_DEFAULT);
 
@@ -121,6 +128,7 @@ public:
         }
 
         is_select = false;
+        commit_kind = OracleCommitKind::Possible;
         fetch_done = false;
     }
 
@@ -198,6 +206,7 @@ public:
             if (stype == OCI_STMT_SELECT) {
                 is_select = true;
             }
+            commit_kind = getCommitKind(stype, str.c_str());
         }
 
         return rc;

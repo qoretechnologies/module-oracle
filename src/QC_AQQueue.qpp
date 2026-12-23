@@ -1071,7 +1071,19 @@ void AQQueuePriv::destructorUnlocked(ExceptionSink *xsink) {
    valid = false;
 }
 
+int AQQueuePriv::checkTransactionUnlocked(const char* m, const char* cause, ExceptionSink* xsink) {
+   if (!m_transaction_lost) {
+      return 0;
+   }
+   endTransactionUnlocked();
+   xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the AQQueue::%s() method was not executed: the connection to "
+      "the Oracle database server was lost, and the messages posted or fetched before and not committed were rolled "
+      "back%s%s", m, cause ? ": " : "", cause ? cause : "");
+   return -1;
+}
+
 int AQQueuePriv::reconnectUnlocked(ExceptionSink* xsink) {
+   noteReconnectUnlocked();
    if (m_hasSubscription) {
       if (reconnectSubscriptionUnlocked(xsink)) {
          endSubscriptionUnlocked();
@@ -1091,6 +1103,7 @@ int AQQueuePriv::reconnectUnlocked(ExceptionSink* xsink) {
 }
 
 int AQQueuePriv::reconnectSubscriptionUnlocked(ExceptionSink* xsink) {
+   noteReconnectUnlocked();
    {
       // the connection is lost: errors stopping the subscription and closing the connection are expected and
       // ignored; the subscription keeps its callback thread, as it is restored below
@@ -1127,6 +1140,7 @@ int AQQueuePriv::reconnectSubscriptionUnlocked(ExceptionSink* xsink) {
 void AQQueuePriv::disconnect(ExceptionSink* xsink) {
    AutoLocker al(l);
    disconnectUnlocked(xsink);
+   endTransactionUnlocked();
 }
 
 void AQQueuePriv::disconnectUnlocked(ExceptionSink* xsink) {
@@ -1156,6 +1170,7 @@ void AQQueuePriv::disconnectUnlocked(ExceptionSink* xsink) {
 void AQQueuePriv::connect(ExceptionSink *xsink) {
    AutoLocker al(l);
    disconnectUnlocked(xsink);
+   endTransactionUnlocked();
    connectUnlocked(xsink);
 }
 
@@ -1167,6 +1182,8 @@ int AQQueuePriv::connectUnlocked(ExceptionSink *xsink) {
       return -1;
    }
    m_conn = m_ds->getPrivateData<QoreOracleConnection>();
+   // the handles of this object must be freed before a lost connection is closed (see disconnectUnlocked())
+   m_conn->setOwnerReconnects();
 
    //printd(5, "AQQueuePriv::connectUnlocked() this: %p qe: %p (%s)\n", this, m_conn->ds.getQoreEncoding(), m_conn->ds.getQoreEncoding()->getCode());
 
@@ -1202,6 +1219,9 @@ int AQQueuePriv::connectUnlocked(ExceptionSink *xsink) {
 }
 
 bool AQQueuePriv::pingUnlocked() {
+   if (m_conn->isLost()) {
+      return false;
+   }
    // a failed ping means that the connection is lost; the error itself is not needed
    ExceptionSink xsink;
    bool rv = OCI_Ping(&m_conn->ocilib, m_conn->ocilib_cn, &xsink);
@@ -1214,8 +1234,11 @@ int AQQueuePriv::checkValidUnlocked(const char* m, ExceptionSink* xsink) {
        xsink->raiseException("AQQUEUE-ERROR", "the AQQueue::%s() method cannot be executed because the AQQueue object has already been deleted in another thread", m);
       return -1;
    }
-   if (!m_conn && connectUnlocked(xsink))
-      return -1;
+   if (!m_conn)
+      return connectUnlocked(xsink);
+   // a call found the connection lost
+   if (m_conn->isLost())
+      return reconnectUnlocked(xsink);
 
    return 0;
 }
@@ -1225,7 +1248,7 @@ bool AQQueuePriv::post(AQMessagePriv *message, ExceptionSink *xsink) {
    if (checkProcess("post", xsink))
       return false;
    AutoLocker al(l);
-   if (checkValidUnlocked("post", xsink))
+   if (checkValidUnlocked("post", xsink) || checkTransactionUnlocked("post", nullptr, xsink))
       return false;
 
     if (!m_enqueue) {
@@ -1297,6 +1320,7 @@ bool AQQueuePriv::post(AQMessagePriv *message, ExceptionSink *xsink) {
         if (*xsink)
             return false;
     }
+    m_uncommitted = true;
 
     return true;
 }
@@ -1306,7 +1330,7 @@ bool AQQueuePriv::post(const QoreHashNode *h, ExceptionSink *xsink) {
    if (checkProcess("post", xsink))
       return false;
    AutoLocker al(l);
-   if (checkValidUnlocked("post", xsink))
+   if (checkValidUnlocked("post", xsink) || checkTransactionUnlocked("post", nullptr, xsink))
       return false;
 
    if (!m_enqueue) {
@@ -1343,6 +1367,7 @@ bool AQQueuePriv::post(const QoreHashNode *h, ExceptionSink *xsink) {
        if (*xsink)
            return false;
    }
+   m_uncommitted = true;
 
    return true;
 }
@@ -1352,10 +1377,14 @@ bool AQQueuePriv::commit(ExceptionSink *xsink) {
    if (checkProcess("commit", xsink))
       return false;
    AutoLocker al(l);
-   if (checkValidUnlocked("commit", xsink))
+   if (checkValidUnlocked("commit", xsink) || checkTransactionUnlocked("commit", nullptr, xsink))
       return false;
 
-   return m_conn->commit(xsink);
+   int rc = m_conn->commit(xsink);
+   if (!rc || m_conn->isLost()) {
+      endTransactionUnlocked();
+   }
+   return rc;
 }
 
 bool AQQueuePriv::rollback(ExceptionSink *xsink) {
@@ -1366,7 +1395,12 @@ bool AQQueuePriv::rollback(ExceptionSink *xsink) {
    if (checkValidUnlocked("rollback", xsink))
       return false;
 
-   return m_conn->rollback(xsink);
+   int rc = m_conn->rollback(xsink);
+   // the transaction of a connection that was lost before is rolled back, too
+   if (!rc || m_conn->isLost()) {
+      endTransactionUnlocked();
+   }
+   return rc;
 }
 
 QoreObject* AQQueuePriv::getMessage(QoreObject* self, int timeout, ExceptionSink *xsink) {
@@ -1374,7 +1408,7 @@ QoreObject* AQQueuePriv::getMessage(QoreObject* self, int timeout, ExceptionSink
    if (checkProcess("getMessage", xsink))
       return 0;
    AutoLocker al(l);
-   if (checkValidUnlocked("getMessage", xsink))
+   if (checkValidUnlocked("getMessage", xsink) || checkTransactionUnlocked("getMessage", nullptr, xsink))
       return 0;
 
    if (!checkDequeueUnlocked(self, xsink))
@@ -1382,16 +1416,16 @@ QoreObject* AQQueuePriv::getMessage(QoreObject* self, int timeout, ExceptionSink
 
    //printd(5, "AQQueuePriv::getMessage() this: %p dequeue: %p msg: %p msg->typinfo: %p (%s)\n", this, m_dequeue, m_dequeue->msg, m_dequeue->msg->typinf, m_dequeue->msg->typinf->name);
 
-   // set timeout if necessary
-   if (!OCI_DequeueSetWaitTime(&m_conn->ocilib, m_dequeue, timeout, xsink)) {
-      if (!*xsink)
-         xsink->raiseException("AQQUEUE-ERROR", "failed to set dequeue timeout of %d second%s", timeout, timeout == 1 ? "" : "s");
-      return 0;
-   }
-
    OCI_Msg *msg;
 
    while (true) {
+      // the timeout is a property of the dequeue handle, which is created again with a new connection
+      if (!OCI_DequeueSetWaitTime(&m_conn->ocilib, m_dequeue, timeout, xsink)) {
+         if (!*xsink)
+            xsink->raiseException("AQQUEUE-ERROR", "failed to set dequeue timeout of %d second%s", timeout, timeout == 1 ? "" : "s");
+         return 0;
+      }
+
       //printd(5, "AQQueuePriv::getMessage() this: %p calling OCI_DequeueGet()\n");
       msg = OCI_DequeueGet(&m_conn->ocilib, m_dequeue, xsink);
       //printd(5, "AQQueuePriv::getMessage() this: %p msg: %p xsink: %d\n", this, msg, (bool)*xsink);
@@ -1405,7 +1439,18 @@ QoreObject* AQQueuePriv::getMessage(QoreObject* self, int timeout, ExceptionSink
                ExceptionSink tmp;
                // try to reconnect if possible
                if (reconnectUnlocked(&tmp)) {
+                  // a transaction that was lost is reported by the next call
                   xsink->assimilate(tmp);
+                  return 0;
+               }
+               if (m_transaction_lost) {
+                  std::string cause;
+                  {
+                     QoreStringValueHelper desc(xsink->getExceptionDesc());
+                     cause = desc->c_str();
+                  }
+                  xsink->clear();
+                  checkTransactionUnlocked("getMessage", cause.c_str(), xsink);
                   return 0;
                }
                xsink->clear();
@@ -1422,6 +1467,7 @@ QoreObject* AQQueuePriv::getMessage(QoreObject* self, int timeout, ExceptionSink
       }
       break;
    }
+   m_uncommitted = true;
 
    OCI_Object *o = OCI_MsgGetObject(&m_conn->ocilib, msg);
 
@@ -2417,6 +2463,8 @@ AQQueue::copy() {
  *
  * @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
  * \c fork())
+ * @throw DBI:ORACLE:TRANSACTION-ERROR the connection was lost, and messages posted or fetched before were rolled back
+ * (see @ref ora_aq_transactions)
  */
 nothing AQQueue::post(AQMessage[AQMessagePriv] msg) {
     priv->post(*msg, xsink);
@@ -2433,6 +2481,8 @@ nothing AQQueue::post(AQMessage[AQMessagePriv] msg) {
  *
  * @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
  * \c fork())
+ * @throw DBI:ORACLE:TRANSACTION-ERROR the connection was lost, and messages posted or fetched before were rolled back
+ * (see @ref ora_aq_transactions)
  */
 nothing AQQueue::post(hash msg) {
    priv->post(msg, xsink);
@@ -2448,6 +2498,8 @@ nothing AQQueue::post(hash msg) {
 
     @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
     \c fork())
+    @throw DBI:ORACLE:TRANSACTION-ERROR the connection was lost, and messages posted or fetched before were rolled back
+    (see @ref ora_aq_transactions)
  */
 *AQMessage AQQueue::getMessage(softint timeout = 0) {
    return priv->getMessage(self, timeout, xsink);
@@ -2500,6 +2552,8 @@ nothing AQQueue::stopSubscription() {
 
     @throw AQQUEUE-FORK-ERROR the object was created by another process (this is a child process created with
     \c fork())
+    @throw DBI:ORACLE:TRANSACTION-ERROR the connection was lost before, and the messages were rolled back (see
+    @ref ora_aq_transactions)
  */
 bool AQQueue::commit() {
     return priv->commit(xsink);
