@@ -39,7 +39,8 @@
 
     If the server's answer to a call that can commit is lost, the server may have committed already.  Since version
     3.4.3, the driver sets the key \c commit_outcome_unknown to \c True in the \c arg hash of every exception raised
-    for the call, including the exceptions in the \c next key.  Check on the server if the transaction was committed
+    for the call, including the exceptions in the \c next key; if \c arg had a value that is not a hash, this value is
+    in the key \c arg of the new hash.  Check on the server if the transaction was committed
     before it is executed again, unless it can safely be executed twice.
 
     The key is set if the connection was lost, or if the receive timeout ended the call, in one of the following:

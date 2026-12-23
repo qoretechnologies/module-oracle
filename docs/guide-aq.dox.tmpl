@@ -42,7 +42,7 @@
     @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()" first to keep the changes:
     @code{.py}
 AQQueue queue("MY_QUEUE", "MY_TYPE", "oracle:user/password@db");
-queue.post({"MESSAGE": "text"});
+queue.post(bindOracleObject("MY_TYPE", {"MESSAGE": "text"}));
 queue.commit();
 delete queue;
     @endcode
