@@ -590,7 +590,15 @@ public:
         return stream.begin(xsink) ? -1 : 0;
     }
 
+    //! The session of the load is gone, and the server discards the load with it: nothing more is sent for it
+    void sessionLost() {
+        prepared = false;
+    }
+
     int loadRows(const QoreHashNode* rows, ExceptionSink* xsink) {
+        if (!prepared) {
+            return raiseSessionLost(xsink);
+        }
         if (rows->size() != columns.size()) {
             stream.setError();
             xsink->raiseException("DBI:ORACLE:DIRECT-PATH-ERROR",
@@ -695,6 +703,10 @@ public:
 
     int terminate(bool success, ExceptionSink* xsink) {
         bool cleanup_ok = true;
+        if (!prepared && success) {
+            raiseSessionLost(xsink);
+            cleanup_ok = false;
+        }
         if (prepared) {
             if (qore_check_cancel(xsink, success ? "Oracle OCI direct path finish" : "Oracle OCI direct path abort")) {
                 success = false;
@@ -721,6 +733,14 @@ public:
     }
 
 private:
+    //! Always returns -1 for convenience
+    int raiseSessionLost(ExceptionSink* xsink) {
+        stream.setError();
+        xsink->raiseException("DBI:ORACLE:DIRECT-PATH-ERROR", "the connection was lost during the OCI direct path "
+            "load; the rows of the load have been discarded");
+        return -1;
+    }
+
     int resetHandles(ExceptionSink* xsink) {
         return conn.checkerr(OCIDirPathColArrayReset(array, conn.errhp),
                     "QoreOracleBulkLoadState::resetHandles() column array", xsink)
@@ -887,6 +907,12 @@ int QoreOracleConnection::bulkLoadBegin(const QoreString* table, const QoreListN
     }
     bulk_load = state.release();
     return 0;
+}
+
+void QoreOracleConnection::bulkLoadSessionLost() {
+    if (bulk_load) {
+        bulk_load->sessionLost();
+    }
 }
 
 int QoreOracleConnection::bulkLoadRows(const QoreHashNode* rows, ExceptionSink* xsink) {

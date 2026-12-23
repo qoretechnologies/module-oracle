@@ -11,8 +11,8 @@
 %bcond_without docs
 %global _find_debuginfo_dwz_opts %{nil}
 Name: qore-oracle-module
-Version: 3.4.1
-Release: 2%{?dist}
+Version: 3.4.2
+Release: 1%{?dist}
 Summary: Oracle database driver and extensions for Qore
 License: MIT AND LGPL-2.1-or-later
 URL: https://github.com/qoretechnologies/module-oracle
@@ -145,6 +145,9 @@ python3 -B -W error test/test_aq_notify_registry.py -v
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Wed Dec 23 2026 David Nichols <david@qore.org> - 3.4.2-1
+- Prevent a failed rollback from committing pending changes on disconnect.
+
 * Sat Oct 03 2026 David Nichols <david@qore.org> - 3.4.1-2
 - Build with the packaged Qore SDK and the separate Oracle Instant Client RPMs.
 - Package source and AOT extensions, metadata, strict API docs and examples.

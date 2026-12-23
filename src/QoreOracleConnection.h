@@ -30,6 +30,8 @@
 
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "OracleRedact.h"
 
@@ -234,7 +236,13 @@ public:
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
     //! active OCI direct path load state
     QoreOracleBulkLoadState* bulk_load;
+
+    //! marks the active direct path load, if any, as ended, as its session is gone; see logon()
+    DLLLOCAL void bulkLoadSessionLost();
 #endif
+
+    //! the service and session handles of earlier sessions, which statements can still refer to; see logon()
+    std::vector<std::pair<OCISvcCtx*, OCISession*>> retired_handles;
 
     QoreString cstr; // connection string
     int number_support;
@@ -433,18 +441,32 @@ public:
         });
     }
 
-    // logoff but do not process error return values
-    DLLLOCAL int logoff() {
+    //! End a session only after a successful rollback
+    DLLLOCAL void logoff() {
         assert(svchp);
+        if (!server_attached) {
+            return;
+        }
 
-        // free all cached typeinfo objects
-        if (ocilib_cn)
+        if (lost) {
+            abandonSession();
+            return;
+        }
+
+        // OCISessionEnd commits pending work. The core can have cleared its transaction flag even when
+        // rollback failed. Use OCI directly here: cleanup must not be cancelled or start a reconnect.
+        sword rc = OCITransRollback(svchp, errhp, OCI_DEFAULT);
+        if (rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO) {
+            abandonSession();
+            return;
+        }
+
+        if (ocilib_cn) {
             clearCache();
-
-        int rc = OCISessionEnd(svchp, errhp, usrhp, 0);
+        }
+        OCISessionEnd(svchp, errhp, usrhp, OCI_DEFAULT);
         OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
         server_attached = false;
-        return rc;
     }
 
     //! closes the connection without ending its session, for a session that cannot be used any more
