@@ -68,6 +68,11 @@ namespace qore_oracle_targets {
 //! the default port of an Oracle listener
 static constexpr int DefaultPort = 1521;
 
+//! the highest number of levels of parameters in a connect descriptor
+/** All functions here that look into the parameters of a parameter call themselves for each level.
+*/
+static constexpr unsigned MaxDescriptorLevels = 16;
+
 //! a parameter of a connect descriptor: <tt>(NAME=value)</tt> or <tt>(NAME=(...)(...))</tt>
 struct Param {
     std::string name;
@@ -99,8 +104,12 @@ static inline std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-//! parses one parameter at s[i] (at its '('); returns false with err set if it is malformed
-static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::string& err) {
+//! parses one parameter at s[i] (at its '('); returns false with err set if it is malformed or has too many levels
+static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::string& err, unsigned level = 1) {
+    if (level > MaxDescriptorLevels) {
+        err = "the connect descriptor has more than " + std::to_string(MaxDescriptorLevels) + " levels of parameters";
+        return false;
+    }
     auto skip = [&]() {
         while (i < s.size() && isspace(static_cast<unsigned char>(s[i]))) {
             ++i;
@@ -137,7 +146,7 @@ static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::s
                 return true;
             }
             Param c;
-            if (!parse_param(s, i, c, err)) {
+            if (!parse_param(s, i, c, err, level + 1)) {
                 return false;
             }
             p.children.push_back(std::move(c));

@@ -42,6 +42,7 @@ public class ConnectTargetsTest inherits QUnit::Test {
         addTestCase("descriptors with FAILOVER_MODE are refused", \failoverMode());
         addTestCase("a parameter given twice in an address is refused", \parameterTwice());
         addTestCase("a parameter of an address with parameters of its own is refused", \nestedParameter());
+        addTestCase("the number of levels in a connect descriptor is limited", \levels());
         addTestCase("characters with a meaning of their own are refused", \reservedCharacters());
         addTestCase("values in double quotes and with spaces around them are accepted", \acceptedValues());
         addTestCase("TNS aliases from tnsnames.ora", \aliases());
@@ -198,6 +199,22 @@ public class ConnectTargetsTest inherits QUnit::Test {
         }
     }
 
+    #! a connect descriptor has at most 16 levels of parameters
+    levels() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        # DESCRIPTION is the first level
+        code<string(int)> get = string sub (int levels) {
+            return sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc))%sy%s)", addr, strmul("(X=", levels - 1),
+                strmul(")", levels - 1));
+        };
+        list<hash<auto>> r = run((
+            {"db": get(16)},
+            {"db": get(17)},
+        ));
+        assertAllowed(r[0], "16 levels");
+        assertRefused(r[1], "more than 16 levels", "17 levels");
+    }
+
     #! the client could read the descriptor in another way than it was checked
     reservedCharacters() {
         string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
@@ -224,8 +241,8 @@ public class ConnectTargetsTest inherits QUnit::Test {
             push rows, {"conn": {"db": ez + "/svc/" + v}, "reason": "a value has", "label": "instance: " + i.value};
             push rows, {"conn": {"db": v, "host": Allowed, "port": AllowedPort}, "reason": "a value has",
                 "label": "database name with a host: " + i.value};
-            push rows, {"conn": {"db": "svc", "host": "127" + i.key + "0.0.1", "port": AllowedPort}, "reason": "a value has",
-                "label": "host: " + i.value};
+            push rows, {"conn": {"db": "svc", "host": "127" + i.key + "0.0.1", "port": AllowedPort},
+                "reason": "a value has", "label": "host: " + i.value};
             push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"%s\")))", addr, v)},
                 "reason": i.key == "\"" ? "connect descriptor" : "a value has", "label": "quoted value: " + i.value};
             # in the text of a descriptor, some of the characters are an error already when it is parsed
