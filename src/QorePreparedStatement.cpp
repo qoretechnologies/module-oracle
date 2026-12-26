@@ -1941,15 +1941,6 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         subdtype = SQLT_NTY_OBJECT;
         dtype = SQLT_NTY;
 
-#if 0
-        const QoreHashNode*  h = reinterpret_cast<const QoreHashNode*>(value);
-        if (h->existsKey("^values^"))
-            buf.oraObj = objBindQore(conn, h, xsink); // IN/OUT
-        else {
-            const QoreStringNode* str = reinterpret_cast<const QoreStringNode*>(h->getKeyValue("value"));
-            buf.oraObj = objPlaceholderQore(conn, str->c_str(), xsink); // IN
-        }
-#endif
         // It seems the value is string instead of hash for IN only NTY since the IN/OUT implementation
         // Qorus #802 Oracle NTY binding by placeholder ends with BIND-ERROR: type 'OracleCollection' is not
         // supported for SQL binding by value and placeholder (eg IN OUT)

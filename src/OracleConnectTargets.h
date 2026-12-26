@@ -737,9 +737,9 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     for (size_t i = 0; i < targets.size(); ++i) {
         QoreValue v = checked->retrieveEntry(i);
         const QoreHashNode* h = v.getType() == NT_HASH ? v.get<const QoreHashNode>() : nullptr;
-        QoreValue host = h ? h->getKeyValue("host") : QoreValue();
+        QoreStringDataHelper host(h ? h->getKeyValue("host") : QoreValue());
         QoreValue addrs = h ? h->getKeyValue("addresses") : QoreValue();
-        if (host.getType() != NT_STRING || host.get<const QoreStringNode>()->compare(targets[i].host.c_str())
+        if (host != targets[i].host
                 || h->getKeyValue("port").getAsBigInt() != targets[i].port || addrs.getType() != NT_LIST) {
             xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection changed after "
                 "they were checked against the sandbox");
@@ -748,9 +748,9 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         std::vector<std::string> list;
         ConstListIterator li(addrs.get<const QoreListNode>());
         while (li.next()) {
-            QoreValue a = li.getValue();
-            if (a.getType() == NT_STRING) {
-                list.push_back(a.get<const QoreStringNode>()->c_str());
+            QoreStringDataHelper a(li.getValue());
+            if (a) {
+                list.push_back(a.c_str());
             }
         }
         if (list.empty()) {
