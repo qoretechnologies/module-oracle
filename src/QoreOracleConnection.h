@@ -431,6 +431,9 @@ public:
 
     DLLLOCAL int logon(ExceptionSink* xsink);
 
+    //! raises an exception and returns -1 if the Oracle client would make this connection again by itself
+    DLLLOCAL int checkNoFailover(ExceptionSink* xsink);
+
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
     /** Starts a driver-native OCI direct path load operation.
         @param table target table name

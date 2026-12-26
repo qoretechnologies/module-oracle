@@ -98,6 +98,11 @@ public:
 #endif
     }
 
+    //! returns true if the connection is restricted by a sandbox; only valid after start()
+    DLLLOCAL bool isActive() const {
+        return active;
+    }
+
     //! called after the attach and before the login: returns 0 if every peer is allowed, -1 if an exception was
     //! raised (the caller detaches the server before anything else)
     DLLLOCAL int check(Datasource& ds, ExceptionSink* xsink) {
@@ -138,13 +143,11 @@ public:
             // entry with a policy manager, as the Qore library checks the destinations before the connection (an entry
             // that allows uncontrolled APIs can still restrict the network); an entry without one restricts nothing
             for (size_t i = 0, e = choosers.size(); i < e; ++i) {
-                QoreSandboxManager* mgr = choosers.getPolicyManagerRef(i);
+                ReferenceHolder<QoreSandboxManager> mgr(choosers.getPolicyManagerRef(i), xsink);
                 if (!mgr) {
                     continue;
                 }
-                bool ok = isAllowed(*mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, xsink);
-                mgr->deref(xsink);
-                if (!ok) {
+                if (!isAllowed(**mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, xsink)) {
                     if (*xsink) {
                         xsink->appendLastDescription(" (the Oracle client was connected there, possibly by a "
                             "redirect of the listener; the connection is refused before the login)");

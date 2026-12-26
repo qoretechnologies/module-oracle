@@ -58,6 +58,8 @@ public class ConnectRedirectTest inherits QUnit::Test {
         addTestCase("a policy that changes while the client connects", \policyChangeTest());
         addTestCase("a sandbox that allows the server by its address only", \addressTest());
         addTestCase("an allowed host name in a denied range", \deniedRangeTest());
+        addTestCase("two hosts of the connection gave the address of the redirect", \twoHostsTest());
+        addTestCase("a sandboxed connection with failover is closed after the login", \failoverTest());
         set_return_value(main());
     }
 
@@ -195,6 +197,58 @@ public class ConnectRedirectTest inherits QUnit::Test {
         }, getAddress(listener_host, listener_port));
         assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
         assertNothing(lastLogin(), "no login");
+    }
+
+    #! one allowed host of the connection is enough, also if another one that gave the same address is not allowed
+    twoHostsTest() {
+        needHostName();
+        on_exit remove on_request;
+        foreach bool allow in ((True, False)) {
+            string addresses = getAddress("127.0.0.3", fake_port) + getAddress(listener_addr, listener_port)
+                + getAddress(listener_host, listener_port);
+            hash<auto> r = openWith(sub (SandboxManager sm) {
+                # all are allowed before the attach
+                sm.setNetworkDefaultPolicy(True);
+                sm.addNetworkAllowedHost(allow ? listener_host : "other.example.com");
+                on_request = sub () { sm.setNetworkDefaultPolicy(False); };
+            }, addresses);
+            if (allow) {
+                assertTrue(r.ok, "the second host is allowed: " + (r.desc ?? ""));
+                assertTrue(exists lastLogin(), "the login reached the database");
+            } else {
+                assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+                assertNeq(-1, (r.desc ?? "").find("refused before the login"), r.desc ?? "");
+            }
+        }
+    }
+
+    #! the service can have failover turned on, which is known after the login; the debug hook stands for such a service
+    failoverTest() {
+        if (!exists_function("dbg_set_failover_enabled")) {
+            testSkip("the module is not a debug build");
+        }
+        code allow = sub (SandboxManager sm) { sm.setNetworkDefaultPolicy(True); };
+        string address = getAddress(listener_host, listener_port);
+        call_function("dbg_set_failover_enabled", True);
+        on_exit call_function("dbg_set_failover_enabled", False);
+        hash<auto> r = openWith(allow, address);
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertNeq(-1, (r.desc ?? "").find("Failover"), r.desc ?? "");
+        # the login itself was made
+        assertTrue(exists lastLogin());
+        # a connection without a sandbox is not affected
+        Datasource ds({
+            "type": "oracle",
+            "user": user,
+            "pass": TestPass,
+            "db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=%s)))", address, service),
+        });
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        ds.close();
+        # the client's own answer
+        call_function("dbg_set_failover_enabled", False);
+        r = openWith(allow, address);
+        assertTrue(r.ok, r.desc ?? "");
     }
 
     #! the rows about a host name need a listener that is given by one

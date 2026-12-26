@@ -46,8 +46,9 @@
     What cannot be determined exactly is refused with \c NETWORK-ACCESS-DENIED: an alias that is not found, or that
     another naming method (LDAP, a names server) or a default domain would resolve, or whose definitions differ
     between the files that the client reads; a protocol other than TCP (\c TCPS: the certificate check of the server
-    uses the host name, which a numeric address would replace; IPC, BEQ); an \c HTTPS_PROXY; Easy Connect parameters
-    (<tt>?...</tt>) or an Easy Connect string without a service.
+    uses the host name, which a numeric address would replace; IPC, BEQ); an \c HTTPS_PROXY; a \c FAILOVER_MODE, with
+    which the client connects again by itself, also to another connect identifier (\c BACKUP); a parameter that is
+    given twice in an \c ADDRESS; Easy Connect parameters (<tt>?...</tt>) or an Easy Connect string without a service.
 */
 
 #include <dlfcn.h>
@@ -202,17 +203,36 @@ static inline const Param* find_child(const Param& p, const char* name) {
     return nullptr;
 }
 
-//! collects the destinations of the ADDRESS parameters, in order; returns false with err set if one cannot be checked
-static inline bool collect_targets(const Param& p, std::vector<Target>& targets, std::string& err) {
+//! returns false with err set if the parameter or one inside it lets the client connect to something else than the
+//! ADDRESS parameters
+static inline bool check_parameter(const Param& p, std::string& err) {
     if (p.name == "HTTPS_PROXY" || p.name == "HTTPS_PROXY_PORT") {
         err = "a connection through an HTTPS proxy cannot be checked against the sandbox";
         return false;
     }
-    if (p.name == "ADDRESS") {
-        // a proxy can be given in the address itself
-        if (find_child(p, "HTTPS_PROXY") || find_child(p, "HTTPS_PROXY_PORT")) {
-            err = "a connection through an HTTPS proxy cannot be checked against the sandbox";
+    if (p.name == "FAILOVER_MODE") {
+        // the client makes a lost connection again by itself, and BACKUP can name another connect identifier
+        err = "a connection with FAILOVER_MODE cannot be checked against the sandbox: the client would connect again "
+            "without a check";
+        return false;
+    }
+    for (const Param& c : p.children) {
+        if (!check_parameter(c, err)) {
             return false;
+        }
+    }
+    return true;
+}
+
+//! collects the destinations of the ADDRESS parameters, in order; returns false with err set if one cannot be checked
+static inline bool collect_address_targets(const Param& p, std::vector<Target>& targets, std::string& err) {
+    if (p.name == "ADDRESS") {
+        // the client gets every parameter, and only one of the same name would be checked
+        for (const Param& c : p.children) {
+            if (find_child(p, c.name.c_str()) != &c) {
+                err = "an ADDRESS of the connect descriptor has the parameter " + c.name + " more than once";
+                return false;
+            }
         }
         const Param* proto = find_child(p, "PROTOCOL");
         std::string protocol = proto ? upper(proto->value) : std::string();
@@ -249,11 +269,16 @@ static inline bool collect_targets(const Param& p, std::vector<Target>& targets,
         return true;
     }
     for (const Param& c : p.children) {
-        if (!collect_targets(c, targets, err)) {
+        if (!collect_address_targets(c, targets, err)) {
             return false;
         }
     }
     return true;
+}
+
+//! checks the descriptor and collects its destinations, in order; returns false with err set if it cannot be checked
+static inline bool collect_targets(const Param& root, std::vector<Target>& targets, std::string& err) {
+    return check_parameter(root, err) && collect_address_targets(root, targets, err);
 }
 
 //! replaces each ADDRESS (in order) with one ADDRESS per checked address; i is the index of the next ADDRESS

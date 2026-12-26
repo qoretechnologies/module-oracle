@@ -39,6 +39,8 @@ public class ConnectTargetsTest inherits QUnit::Test {
         addTestCase("Easy Connect strings", \ezConnect());
         addTestCase("connect descriptors and failover lists", \descriptors());
         addTestCase("what cannot be checked is refused", \refused());
+        addTestCase("descriptors with FAILOVER_MODE are refused", \failoverMode());
+        addTestCase("a parameter given twice in an address is refused", \parameterTwice());
         addTestCase("TNS aliases from tnsnames.ora", \aliases());
         addTestCase("TNS aliases that cannot be resolved exactly are refused", \aliasRefused());
         set_return_value(main());
@@ -116,6 +118,63 @@ public class ConnectTargetsTest inherits QUnit::Test {
         assertRefused(r[4], "parameters", "Easy Connect parameters");
         assertRefused(r[5], "without a service", "Easy Connect without a service");
         assertRefused(r[6], "parentheses", "malformed descriptor");
+    }
+
+    #! the client would make the connection again by itself, also to the connect identifier in BACKUP
+    failoverMode() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        string admin = tmp.path + "/failover";
+        mkdir(admin);
+        writeFile(admin + "/tnsnames.ora", sprintf("qtest_failover = (DESCRIPTION = %s (CONNECT_DATA = "
+            "(SERVICE_NAME = svc)(FAILOVER_MODE = (TYPE = select)(METHOD = basic))))\n", addr));
+        list<string> modes = (
+            "(FAILOVER_MODE=(BACKUP=other)(TYPE=session)(METHOD=preconnect))",
+            "(FAILOVER_MODE=(TYPE=none))",
+            "( failover_mode = (type = select))",
+            "(FAILOVER_MODE=)",
+        );
+        list<hash<auto>> conns = ();
+        foreach string mode in (modes) {
+            push conns, {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)%s))", addr, mode)};
+        }
+        conns += (
+            # not in its usual place
+            {"db": sprintf("(DESCRIPTION=(FAILOVER_MODE=(TYPE=select))%s(CONNECT_DATA=(SERVICE_NAME=svc)))", addr)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(FAILOVER_MODE=(TYPE=select)))"
+                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Allowed, AllowedPort)},
+            {"db": sprintf("(DESCRIPTION_LIST=(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)))"
+                "(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(FAILOVER_MODE=(TYPE=select)))))", addr, addr)},
+            {"db": "qtest_failover"},
+            # a list of addresses is used only while connecting
+            {"db": sprintf("(DESCRIPTION=(FAILOVER=on)(ADDRESS_LIST=%s%s)(CONNECT_DATA=(SERVICE_NAME=svc)))", addr,
+                addr)},
+        );
+        list<hash<auto>> r = run(conns, {"TNS_ADMIN": admin});
+        assertEq(9, r.size());
+        for (int i = 0; i < 8; ++i) {
+            assertRefused(r[i], "FAILOVER_MODE", conns[i].db);
+        }
+        assertAllowed(r[8], "FAILOVER=on");
+    }
+
+    #! only the first parameter of a name would be checked, and the client gets all of them
+    parameterTwice() {
+        string cd = "(CONNECT_DATA=(SERVICE_NAME=svc))";
+        hash<string, string> addresses = {
+            "PORT": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(PORT=1521)", Allowed, AllowedPort),
+            "HOST": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(host = %s)", Allowed, AllowedPort, Denied),
+            "PROTOCOL": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(PROTOCOL=TCPS)", Allowed, AllowedPort),
+            "SEND_BUF_SIZE": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(SEND_BUF_SIZE=9000)(SEND_BUF_SIZE=9000)",
+                Allowed, AllowedPort),
+        };
+        list<hash<auto>> conns = ();
+        foreach string address in (addresses.iterator()) {
+            push conns, {"db": sprintf("(DESCRIPTION=(ADDRESS=%s)%s)", address, cd)};
+        }
+        list<hash<auto>> r = run(conns);
+        foreach string name in (keys addresses) {
+            assertRefused(r[$#], name + " more than once", name);
+        }
     }
 
     aliases() {
