@@ -795,6 +795,7 @@ protected:
 
     DLLLOCAL static sb4 readClobCallback(void *sp, CONST dvoid *bufp, ub4 len, ub1 piece) {
         //printd(5, "QoreOracleConnection::readClobCallback(%p, %p, %d, %d)\n", sp, bufp, len, piece);
+        // note: safe; sp is the string node that the caller of OCILobRead() made
         (reinterpret_cast<QoreStringNode *>(sp))->concat((char*)bufp, len);
         return OCI_CONTINUE;
     }

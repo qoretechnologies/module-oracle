@@ -1432,11 +1432,11 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 // the values that the debug hooks below mask, from a hash with the keys of a datasource: "user", "pass", "db", "host"
 // and "port"
 static qore_oracle_redact::secret_list_t ora_dbg_secrets(const QoreHashNode* h) {
-    auto str = [h] (const char* key) -> const char* {
-        QoreValue v = h->getKeyValue(key);
-        return v.getType() == NT_STRING ? v.get<const QoreStringNode>()->c_str() : nullptr;
-    };
-    return qore_oracle_redact::get_secrets(str("user"), str("pass"), str("db"), nullptr, str("host"),
+    QoreStringDataHelper user(h->getKeyValue("user"));
+    QoreStringDataHelper pass(h->getKeyValue("pass"));
+    QoreStringDataHelper db(h->getKeyValue("db"));
+    QoreStringDataHelper host(h->getKeyValue("host"));
+    return qore_oracle_redact::get_secrets(user.c_str(), pass.c_str(), db.c_str(), nullptr, host.c_str(),
         (int)h->getKeyValue("port").getAsBigInt());
 }
 
@@ -1460,18 +1460,16 @@ DLLLOCAL QoreValue ora_dbg_oci_check_status(const QoreListNode* args, RuntimeCon
             (long long)status);
         return QoreValue();
     }
-    QoreValue who = get_param_value(args, 1);
-    return static_cast<int64>(QoreOracleConnection::checkStatus((sword)status,
-        who.getType() == NT_STRING ? who.get<const QoreStringNode>()->c_str() : nullptr, xsink));
+    QoreStringDataHelper who(get_param_value(args, 1));
+    return static_cast<int64>(QoreOracleConnection::checkStatus((sword)status, who.c_str(), xsink));
 }
 
 DLLLOCAL QoreValue ora_dbg_oci_invalid_handle(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
     // the Oracle client's own status for a call with a null handle; no environment is needed
     ub4 value = 0;
     sword status = OCIAttrSet(nullptr, OCI_HTYPE_SESSION, &value, 0, OCI_ATTR_USERNAME, nullptr);
-    QoreValue who = get_param_value(args, 0);
-    QoreOracleConnection::checkStatus(status,
-        who.getType() == NT_STRING ? who.get<const QoreStringNode>()->c_str() : nullptr, xsink);
+    QoreStringDataHelper who(get_param_value(args, 0));
+    QoreOracleConnection::checkStatus(status, who.c_str(), xsink);
     return static_cast<int64>(status);
 }
 
@@ -1497,7 +1495,7 @@ DLLLOCAL QoreValue ora_dbg_oci_warnings(const QoreListNode* args, RuntimeConfig&
             return QoreValue();
         }
         records.push_back(OraDbgRecord{(sb4)h->getKeyValue("code").getAsBigInt(),
-            h->getKeyValue("text").get<const QoreStringNode>()->c_str()});
+            QoreStringDataHelper(h->getKeyValue("text")).c_str()});
     }
     // the records are read as OCIErrorGet() reads them: copied into the buffer, cut to its size and terminated
     return ora_dbg_warning_events([&records] (ub4 ix, sb4* code, text* buf, ub4 size) -> sword {
@@ -1515,7 +1513,7 @@ DLLLOCAL QoreValue ora_dbg_oci_warnings(const QoreListNode* args, RuntimeConfig&
 
 DLLLOCAL QoreValue ora_dbg_oci_client_warnings(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
     const QoreHashNode* conn = get_param_value(args, 0).get<const QoreHashNode>();
-    const QoreStringNode* input = get_param_value(args, 1).get<const QoreStringNode>();
+    QoreStringDataHelper input(get_param_value(args, 1));
 
     // an environment and an error handle of the Oracle client, without a connection
     QoreOracleEnvironment env;
@@ -1533,7 +1531,7 @@ DLLLOCAL QoreValue ora_dbg_oci_client_warnings(const QoreListNode* args, Runtime
     // a real diagnostic record of the client, whose message repeats the input: "OCI-22062: invalid input string
     // [<input>]"
     OCINumber number;
-    sword status = OCINumberFromText(errhp, (const oratext*)input->c_str(), (ub4)input->size(), (const oratext*)"9",
+    sword status = OCINumberFromText(errhp, (const oratext*)input.c_str(), (ub4)input.size(), (const oratext*)"9",
         1, nullptr, 0, &number);
     if (status != OCI_ERROR) {
         xsink->raiseException("ORACLE-DEBUG-ERROR", "the Oracle client accepted the input as a number (status %d)",
