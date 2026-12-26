@@ -19,6 +19,8 @@
       (<a href="https://github.com/qoretechnologies/qore/issues/9856">qore#9856</a>)
     - @ref Qore::Oracle::AQQueue::getMessage() "AQQueue::getMessage()" keeps its timeout if the connection is lost and
       made again in the call; before, it waited without a limit
+    - a connection from sandboxed code to a server that the network policy allows by its host name is no longer refused
+      before the login (see @ref ora_sandbox_connections_redirect)
 
     @section oracle3_4_2 oracle Driver Version 3.4.2
     - closing or resetting a connection rolls back uncommitted changes, also after a failed rollback; before, the

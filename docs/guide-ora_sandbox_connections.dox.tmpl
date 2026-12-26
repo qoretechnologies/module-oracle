@@ -45,6 +45,11 @@
     that the policy allows proceeds (so a redirect within the allowed addresses works), and one to an address that it
     does not allow, or whose address cannot be determined, is detached and refused with \c NETWORK-ACCESS-DENIED.
 
+    A policy can allow the server by its host name (\c SandboxManager::addNetworkAllowedHost()): the address is checked
+    with the host of the connection that it was resolved from before the attach; if several hosts of the connection gave
+    it, one that the policy allows is enough.  The address of a redirect that no host of the connection gave is checked
+    by itself, so the policy must allow it by an address range.  A denied range always takes precedence.
+
     The address is read from the TCP sockets that the attach opened (Linux: \c /proc/self/fd and \c getpeername());
     a socket that another thread opened at the same time is checked too, which can refuse a connection but never
     allow one.  On other platforms, connections that a restricting sandbox chose are refused for now.
