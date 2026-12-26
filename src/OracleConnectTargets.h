@@ -48,7 +48,9 @@
     between the files that the client reads; a protocol other than TCP (\c TCPS: the certificate check of the server
     uses the host name, which a numeric address would replace; IPC, BEQ); an \c HTTPS_PROXY; a \c FAILOVER_MODE, with
     which the client connects again by itself, also to another connect identifier (\c BACKUP); a parameter that is
-    given twice in an \c ADDRESS; Easy Connect parameters (<tt>?...</tt>) or an Easy Connect string without a service.
+    given twice in an \c ADDRESS, or that has parameters of its own there; a name or a value with a character that can
+    have a meaning of its own in a connect descriptor (see check_characters()); Easy Connect parameters
+    (<tt>?...</tt>) or an Easy Connect string without a service.
 */
 
 #include <dlfcn.h>
@@ -194,6 +196,76 @@ static inline void render(const Param& p, std::string& out) {
     out += ')';
 }
 
+//! returns true if both have the same names, values and parameters, in the same order
+static inline bool same_param(const Param& a, const Param& b) {
+    if (a.name != b.name || a.value != b.value || a.has_children != b.has_children
+            || a.children.size() != b.children.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+        if (!same_param(a.children[i], b.children[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//! renders the connect descriptor that the client gets; returns false with err set if its text can be read as another
+//! descriptor than the one given
+static inline bool render_checked(const Param& root, std::string& out, std::string& err) {
+    out.clear();
+    render(root, out);
+    Param again;
+    std::string parse_err;
+    if (!parse_descriptor(out, again, parse_err) || !same_param(root, again)) {
+        err = "the text of the connect descriptor is ambiguous";
+        return false;
+    }
+    return true;
+}
+
+//! returns true if the character can be a part of the name of a parameter
+static inline bool is_name_char(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+        || c == '-';
+}
+
+//! returns true if the character can have a meaning of its own in the value of a parameter
+static inline bool is_reserved_char(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return u < 0x20 || u == 0x7f || c == '(' || c == ')' || c == '=' || c == '"' || c == '\'' || c == '\\' || c == '#';
+}
+
+//! returns false with err set if a name or a value has a character with which the client could read the descriptor in
+//! another way than it was checked
+/** A value can be in double quotes as a whole.  The errors do not show the value, as it is one of the connection's.
+*/
+static inline bool check_characters(const Param& p, std::string& err) {
+    for (char c : p.name) {
+        if (!is_name_char(c)) {
+            err = "the name of a parameter has a character other than a letter, a digit, '_', '.' or '-'";
+            return false;
+        }
+    }
+    size_t b = 0, e = p.value.size();
+    if (e > 1 && p.value.front() == '"' && p.value.back() == '"') {
+        ++b;
+        --e;
+    }
+    for (size_t i = b; i < e; ++i) {
+        if (is_reserved_char(p.value[i])) {
+            err = "a value has a parenthesis, '=', a quote, a backslash, '#' or a control character";
+            return false;
+        }
+    }
+    for (const Param& c : p.children) {
+        if (!check_characters(c, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline const Param* find_child(const Param& p, const char* name) {
     for (const Param& c : p.children) {
         if (c.name == name) {
@@ -227,8 +299,12 @@ static inline bool check_parameter(const Param& p, std::string& err) {
 //! collects the destinations of the ADDRESS parameters, in order; returns false with err set if one cannot be checked
 static inline bool collect_address_targets(const Param& p, std::vector<Target>& targets, std::string& err) {
     if (p.name == "ADDRESS") {
-        // the client gets every parameter, and only one of the same name would be checked
+        // the client gets every parameter, and only one of the same name, and none inside another, would be checked
         for (const Param& c : p.children) {
+            if (c.has_children) {
+                err = "the parameter " + c.name + " in an ADDRESS of the connect descriptor has parameters of its own";
+                return false;
+            }
             if (find_child(p, c.name.c_str()) != &c) {
                 err = "an ADDRESS of the connect descriptor has the parameter " + c.name + " more than once";
                 return false;
@@ -278,7 +354,9 @@ static inline bool collect_address_targets(const Param& p, std::vector<Target>& 
 
 //! checks the descriptor and collects its destinations, in order; returns false with err set if it cannot be checked
 static inline bool collect_targets(const Param& root, std::vector<Target>& targets, std::string& err) {
-    return check_parameter(root, err) && collect_address_targets(root, targets, err);
+    std::string text;
+    return check_characters(root, err) && render_checked(root, text, err) && check_parameter(root, err)
+        && collect_address_targets(root, targets, err);
 }
 
 //! replaces each ADDRESS (in order) with one ADDRESS per checked address; i is the index of the next ADDRESS
@@ -308,7 +386,8 @@ static inline void pin_addresses(Param& p, const std::vector<std::vector<std::st
 static inline Param make_value(const char* name, const std::string& value) {
     Param p;
     p.name = name;
-    p.value = value;
+    // as for a value in a connect descriptor
+    p.value = trim(value);
     return p;
 }
 
@@ -789,8 +868,11 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     }
     size_t i = 0;
     pin_addresses(root, addresses, i);
-    out.clear();
-    render(root, out);
+    if (!render_checked(root, out, err)) {
+        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection cannot be "
+            "checked against the sandbox: %s", err.c_str());
+        return -1;
+    }
     return 0;
 }
 #endif
