@@ -635,11 +635,16 @@ int QoreOracleSimpleStatement::exec(const char* sql, unsigned len, ExceptionSink
         return -1;
     }
 
-    int status;
+    int status = OCI_ERROR;
     {
         // Register cancel callback for interruptible execution
         QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-        status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, 1, 0, 0, 0, OCI_DEFAULT);
+        if (!cancel_helper.checkCancel(xsink, "executing Oracle statement")) {
+            status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, 1, 0, 0, 0, OCI_DEFAULT);
+        }
+    }
+    if (*xsink) {
+        return -1;
     }
     return conn.checkerr(status, "QoreOracleSimpleStatement::exec", xsink);
 }

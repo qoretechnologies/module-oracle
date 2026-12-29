@@ -63,6 +63,15 @@ public:
     DLLLOCAL QoreOracleCancelHelper(OCISvcCtx* svchp, OCIError* errhp);
     DLLLOCAL ~QoreOracleCancelHelper();
 
+    //! Re-checks for a program interrupt after registerCancelCallback() and before the OCI call starts.
+    /** Closes the window between an earlier interrupt check and callback registration; a small residual
+        window remains between this check and entering the blocking call inside OCI.
+        @return true if interrupted (an exception was raised in xsink)
+    */
+    DLLLOCAL bool checkCancel(ExceptionSink* xsink, const char* op = "executing Oracle operation") const {
+        return qore_check_cancel(xsink, op);
+    }
+
     // Non-copyable
     QoreOracleCancelHelper(const QoreOracleCancelHelper&) = delete;
     QoreOracleCancelHelper& operator=(const QoreOracleCancelHelper&) = delete;
