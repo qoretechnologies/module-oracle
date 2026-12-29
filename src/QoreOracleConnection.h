@@ -35,6 +35,73 @@
 
 #include "OracleRedact.h"
 
+#ifndef QORE_HAS_DBI_CONNECT_DENIED_MSG
+#error "qore-oracle-module requires Qore headers providing qore_dbi_msg_restricted() and qore_dbi_raise_connect_denied() (QORE_HAS_DBI_CONNECT_DENIED_MSG)"
+#endif
+
+//! returns true if the Oracle error code during logon is a server-side login refusal (qore#10174)
+static inline bool qore_oracle_is_server_connect_refusal(sb4 code) {
+    switch (code) {
+        case 18:    // ORA-00018: maximum number of sessions exceeded
+        case 19:    // ORA-00019: maximum number of session licenses exceeded
+        case 20:    // ORA-00020: maximum number of processes exceeded
+        case 1005:  // ORA-01005: null password given; logon denied
+        case 1017:  // ORA-01017: invalid username/password; logon denied
+        case 1033:  // ORA-01033: ORACLE initialization or shutdown in progress
+        case 1034:  // ORA-01034: ORACLE not available
+        case 1045:  // ORA-01045: user lacks CREATE SESSION privilege; logon denied
+        case 1089:  // ORA-01089: immediate shutdown in progress
+        case 1090:  // ORA-01090: shutdown in progress
+        case 2391:  // ORA-02391: exceeded simultaneous SESSIONS_PER_USER limit
+        case 28000: // ORA-28000: the account is locked
+        case 28001: // ORA-28001: the password has expired
+        case 28002: // ORA-28002: the password will expire
+        case 28009: // ORA-28009: connection as SYS should be as SYSDBA or SYSOPER
+        case 28040: // ORA-28040: no matching authentication protocol
+            return true;
+        default:
+            return false;
+    }
+}
+
+//! returns true if the Oracle error code indicates a lost or terminated connection/session (qore#10174)
+static inline bool qore_oracle_is_connection_lost(sb4 code) {
+    switch (code) {
+        case 28:    // ORA-00028: your session has been killed
+        case 31:    // ORA-00031: session marked for kill
+        case 1012:  // ORA-01012: not logged on
+        case 1033:  // ORA-01033: ORACLE initialization or shutdown in progress
+        case 1034:  // ORA-01034: ORACLE not available
+        case 1041:  // ORA-01041: internal error. hostdef extension doesn't exist
+        case 1089:  // ORA-01089: immediate shutdown in progress
+        case 1090:  // ORA-01090: shutdown in progress
+        case 1092:  // ORA-01092: ORACLE instance terminated. Disconnection forced
+        case 2396:  // ORA-02396: exceeded maximum idle time, please connect again
+        case 2397:  // ORA-02397: exceeded PRIVATE_SGA limit
+        case 2399:  // ORA-02399: exceeded maximum connect time, you are being logged off
+        case 3113:  // ORA-03113: end-of-file on communication channel
+        case 3114:  // ORA-03114: not connected to ORACLE
+        case 3135:  // ORA-03135: connection lost contact
+        case 3136:  // ORA-03136: inbound connection timed out
+        case 3150:  // ORA-03150: end-of-file on communication channel for database link
+        case 12152: // ORA-12152: TNS: unable to send break message
+        case 12170: // ORA-12170: TNS: connect timeout occurred
+        case 12537: // ORA-12537: TNS: connection closed
+        case 12547: // ORA-12547: TNS: lost contact
+        case 12570: // ORA-12570: TNS: packet reader failure
+        case 12571: // ORA-12571: TNS: packet writer failure
+        case 12609: // ORA-12609: TNS: receive timeout occurred
+        case 24324: // ORA-24324: service handle not initialized
+        case 24327: // ORA-24327: need explicit attach before authenticating a user
+        case 25408: // ORA-25408: can not safely replay call
+        case 28860: // ORA-28860: Fatal SSL error
+        case 28864: // ORA-28864: SSL connection closed gracefully
+            return true;
+        default:
+            return false;
+    }
+}
+
 // the size of a buffer that holds the largest message of the Oracle client
 #ifdef OCI_ERROR_MAXMSG_SIZE2
 #define QORE_OCI_ERROR_MSG_SIZE OCI_ERROR_MAXMSG_SIZE2

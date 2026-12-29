@@ -44,8 +44,20 @@ static std::string ocilib_err_message(OCI_Error* err) {
 
 void ocilib_err_handler(OCI_Error *err, ExceptionSink* xsink) {
    if (xsink && !err->warning) {
-      QoreStringNodeHolder desc(new QoreStringNode);
       int ocicode = OCI_ErrorGetOCICode(err);
+      OCI_Connection* con = err->con ? err->con : (err->stmt ? err->stmt->con : nullptr);
+      const QoreOracleConnection* qconn = (con && con->usrdata)
+         ? static_cast<const QoreOracleConnection*>(con->usrdata) : nullptr;
+      if (qore_dbi_msg_restricted() && ((qconn && qconn->isLost()) || qore_oracle_is_connection_lost(ocicode))) {
+         if (ocicode > 0) {
+            xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost (ORA-%05d)",
+               ocicode);
+         } else {
+            xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost");
+         }
+         return;
+      }
+      QoreStringNodeHolder desc(new QoreStringNode);
       if (ocicode)
          desc->sprintf("ORA-%05d: ", ocicode);
       int ocilibcode = OCI_ErrorGetInternalCode2(err);

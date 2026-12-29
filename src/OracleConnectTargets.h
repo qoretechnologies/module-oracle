@@ -695,8 +695,10 @@ static inline QoreListNode* get_connect_targets(Datasource* ds, ExceptionSink* x
     std::string err;
     if (!get_descriptor(ds->getHostName(), ds->getPort(), ds->getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection cannot be "
-            "checked against the sandbox: %s", err.c_str());
+        QoreStringMaker full_desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+            err.c_str());
+        qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
+            "the oracle connection is denied by the sandbox", full_desc.c_str());
         return nullptr;
     }
     if (targets.empty()) {
@@ -723,8 +725,10 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     std::string err;
     if (!get_descriptor(ds.getHostName(), ds.getPort(), ds.getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection cannot be "
-            "checked against the sandbox: %s", err.c_str());
+        QoreStringMaker full_desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+            err.c_str());
+        qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
+            "the oracle connection is denied by the sandbox", full_desc.c_str());
         return -1;
     }
     // the destinations are determined again (a configuration file could have changed) and must be the checked ones
@@ -756,8 +760,10 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         if (list.empty()) {
             // the message does not name the destination: its host is one of the connection's values, which
             // exceptions do not show (qore#7031)
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "no checked address for destination %d of the Oracle "
-                "connection (port %d)", (int)i + 1, targets[i].port);
+            QoreStringMaker full_desc("no checked address for destination %d of the Oracle connection (port %d)",
+                (int)i + 1, targets[i].port);
+            qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
+                "the oracle connection is denied by the sandbox", full_desc.c_str());
             return -1;
         }
         addresses.push_back(std::move(list));

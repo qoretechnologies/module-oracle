@@ -11,7 +11,7 @@
 %bcond_without docs
 %global _find_debuginfo_dwz_opts %{nil}
 Name: qore-oracle-module
-Version: 3.4.3
+Version: 3.5.0
 Release: 1%{?dist}
 Summary: Oracle database driver and extensions for Qore
 License: MIT AND LGPL-2.1-or-later

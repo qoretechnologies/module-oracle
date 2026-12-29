@@ -1,0 +1,271 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+
+%requires QUnit
+%requires oracle
+
+%exec-class OracleSandboxNeutralErrorsTest
+
+#! verifies qore#10174 fixed neutral connect, refusal, and lost-connection errors for restricted callers
+class OracleSandboxNeutralErrorsTest inherits QUnit::Test {
+    private {
+        *string connstr;
+    }
+
+    constructor() : QUnit::Test("OracleSandboxNeutralErrorsTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE ?? shift ARGV;
+        addTestCase("offline TNS/client connect failure uses neutral text and omits alterr",
+            \testOfflineClientConnectFailure());
+        addTestCase("denied destination uses neutral refusal text", \testDeniedDestination());
+        addTestCase("live server login refusal, unknown service, working statement error, and lost connection",
+            \testLiveOracle());
+        set_return_value(main());
+    }
+
+    private static Program makeRestricted(SandboxManager sm) {
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse("
+hash<ExceptionInfo> sub open_ex(hash<auto> cfg) {
+    try {
+        Datasource ds(cfg);
+        ds.open();
+        ds.close();
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"open succeeded\";
+}
+
+hash<ExceptionInfo> sub select_ex(hash<auto> cfg, string sql) {
+    Datasource ds(cfg);
+    ds.open();
+    on_exit ds.close();
+    try {
+        ds.select(sql);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"select succeeded\";
+}
+
+Datasource sub open_ds(hash<auto> cfg) {
+    Datasource ds(cfg);
+    ds.open();
+    return ds;
+}
+
+hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
+    try {
+        ds.select(sql);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"select succeeded\";
+}
+", "oracle-neutral-sb");
+        return p;
+    }
+
+    private static SandboxManager allowLocalDenyTestNet() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.addNetworkDeniedIPRange("203.0.113.0/24");
+        return sm;
+    }
+
+    testOfflineClientConnectFailure() {
+        # bind an unused local port (not listening) so OCI returns ORA-12541 (no listener)
+        Socket unused();
+        unused.bind("127.0.0.1:0");
+        int port = unused.getSocketInfo().port;
+        on_exit unused.close();
+
+        hash<auto> cfg = {
+            "type": "oracle",
+            "user": "testuser99",
+            "pass": "testpass99",
+            "db": sprintf("//127.0.0.1:%d/FREEPDB1", port),
+        };
+        Program p = makeRestricted(allowLocalDenyTestNet());
+        hash<ExceptionInfo> sb = p.callFunction("open_ex", cfg);
+        assertEq("DBI:ORACLE:OCI-ERROR", sb.err);
+        assertEq("cannot connect to the oracle server", sb.desc);
+        assertFalse(exists sb.arg.alterr,
+            sprintf("restricted client/TNS connect failure must omit alterr: %y", sb.arg));
+        assertFalse(sb.desc.find("12541") >= 0);
+        assertFalse(sb.desc.find("127.0.0.1") >= 0);
+
+        # trusted caller still gets ORA-12541 and OCI-12541
+        Datasource ds(cfg);
+        hash<ExceptionInfo> host;
+        try {
+            ds.open();
+            ds.close();
+            fail("expected DBI:ORACLE:OCI-ERROR");
+        } catch (hash<ExceptionInfo> ex) {
+            host = ex;
+        }
+        assertEq("DBI:ORACLE:OCI-ERROR", host.err);
+        assertEq("OCI-12541", host.arg.alterr);
+        assertRegex("ORA-12541", host.desc);
+    }
+
+    testDeniedDestination() {
+        hash<auto> cfg = {
+            "type": "oracle",
+            "user": "testuser99",
+            "pass": "testpass99",
+            "db": "//203.0.113.1:1521/FREEPDB1",
+        };
+        Program p = makeRestricted(allowLocalDenyTestNet());
+        hash<ExceptionInfo> sb = p.callFunction("open_ex", cfg);
+        assertEq("NETWORK-ACCESS-DENIED", sb.err);
+        assertEq("the oracle connection is denied by the sandbox", sb.desc);
+        assertFalse(sb.desc.find("203.0.113.1") >= 0);
+    }
+
+    #! minimal TCP relay that drops both sides when stop is pushed (to trigger ORA-03113/03114/03135 deterministically)
+    private static hash<auto> startDropProxy(string target_host, int target_port) {
+        Socket listener();
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        int port = listener.getSocketInfo().port;
+        Queue stop();
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            on_exit listener.close();
+            *Socket cli = listener.accept(5s);
+            if (!cli) {
+                return;
+            }
+            on_exit cli.close();
+            Socket srv();
+            try {
+                srv.connect(sprintf("%s:%d", target_host, target_port), 5s);
+            } catch () {
+                return;
+            }
+            on_exit srv.close();
+            while (True) {
+                if (stop.size() > 0) {
+                    return;
+                }
+                if (cli.isDataAvailable(20ms)) {
+                    try {
+                        binary d = cli.recvBinary(0, 50ms);
+                        if (!d.size()) {
+                            return;
+                        }
+                        srv.send(d);
+                    } catch () {
+                        return;
+                    }
+                }
+                if (srv.isDataAvailable(20ms)) {
+                    try {
+                        binary d = srv.recvBinary(0, 50ms);
+                        if (!d.size()) {
+                            return;
+                        }
+                        cli.send(d);
+                    } catch () {
+                        return;
+                    }
+                }
+            }
+        }();
+        return {"port": port, "stop": stop, "done": done};
+    }
+
+    testLiveOracle() {
+        if (!connstr.val()) {
+            testSkip("QORE_DB_CONNSTR_ORACLE not set");
+        }
+        hash<auto> parsed = parse_datasource(connstr);
+        if (parsed.type != "oracle") {
+            testSkip("QORE_DB_CONNSTR_ORACLE is not an oracle datasource");
+        }
+        Program p = makeRestricted(allowLocalDenyTestNet());
+
+        # 1. Server login refusal (wrong password -> ORA-01017)
+        {
+            hash<auto> bad = parsed + {"pass": "wrong_pass_10174_xyz"};
+            hash<ExceptionInfo> sb = p.callFunction("open_ex", bad);
+            assertEq("DBI:ORACLE:OCI-ERROR", sb.err);
+            assertEq("the oracle server refused the connection (ORA-01017)", sb.desc);
+            assertEq("OCI-01017", sb.arg.alterr);
+            assertFalse(sb.desc.find("invalid username/password") >= 0);
+
+            Datasource ds(bad);
+            hash<ExceptionInfo> host;
+            try {
+                ds.open();
+                ds.close();
+                fail("expected ORA-01017");
+            } catch (hash<ExceptionInfo> ex) {
+                host = ex;
+            }
+            assertEq("OCI-01017", host.arg.alterr);
+            assertRegex("ORA-01017", host.desc);
+        }
+
+        # 2. Unknown service (listener ORA-12514 -> neutral "cannot connect", omits alterr)
+        if (parsed.host.val()) {
+            hash<auto> bad_svc = {
+                "type": "oracle",
+                "user": parsed.user,
+                "pass": parsed.pass,
+                "db": sprintf("//%s:%d/NO_SUCH_SVC_10174", parsed.host, parsed.port ?? 1521),
+            };
+            hash<ExceptionInfo> sb = p.callFunction("open_ex", bad_svc);
+            assertEq("DBI:ORACLE:OCI-ERROR", sb.err);
+            assertEq("cannot connect to the oracle server", sb.desc);
+            assertFalse(exists sb.arg.alterr,
+                sprintf("restricted ORA-12514 must omit alterr: %y", sb.arg));
+            assertFalse(sb.desc.find("NO_SUCH_SVC_10174") >= 0);
+        }
+
+        # 3. Normal statement error on a working connection (ORA-00942) stays visible
+        {
+            hash<ExceptionInfo> sb = p.callFunction("select_ex", parsed,
+                "select * from qore_no_such_table_10174_xyz");
+            assertEq("DBI:ORACLE:OCI-ERROR", sb.err);
+            assertEq("OCI-00942", sb.arg.alterr);
+            assertRegex("ORA-00942", sb.desc);
+        }
+
+        # 4. Working connection dropped mid-session -> lost-connection neutral text
+        if (parsed.host.val()) {
+            hash<auto> px = startDropProxy(parsed.host, parsed.port ?? 1521);
+            hash<auto> pxcfg = {
+                "type": "oracle",
+                "user": parsed.user,
+                "pass": parsed.pass,
+                "db": sprintf("//127.0.0.1:%d/%s", px.port, parsed.db),
+            };
+            Datasource ds = p.callFunction("open_ds", pxcfg);
+            on_exit {
+                try {
+                    ds.close();
+                } catch () {
+                }
+            }
+            # drop the proxy so the working session breaks and reconnect cannot succeed
+            px.stop.push(True);
+            px.done.waitForZero();
+            hash<ExceptionInfo> sb = p.callFunction("ds_select_ex", ds, "select 1 from dual");
+            assertEq("DBI:ORACLE:OCI-ERROR", sb.err);
+            assertRegex("^the connection to the oracle server was lost( \\(ORA-[0-9]{5}\\))?$", sb.desc);
+            assertFalse(sb.desc.find("end-of-file") >= 0);
+        }
+    }
+}

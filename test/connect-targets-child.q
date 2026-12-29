@@ -42,8 +42,24 @@ sm.setRawDatasourcePolicy(True);
 %endif
 p.setSandboxManager(sm);
 
+Program tp(PO_NEW_STYLE);
+tp.parse(SandboxedSource, "trusted-sandboxed");
+SandboxManager tsm();
+tsm.setNetworkDefaultPolicy(True);
+tsm.addNetworkDeniedIPRange(DeniedAddress + "/32");
+tsm.setUncontrolledApiPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+tsm.setRawDatasourcePolicy(True);
+%endif
+tp.setSandboxManager(tsm);
+
 list<auto> rv = ();
 foreach hash<auto> conn in (parse_json(ARGV[0])) {
-    rv += p.callFunction("try_open", conn);
+    hash<auto> r = p.callFunction("try_open", conn);
+    if (r.err == "NETWORK-ACCESS-DENIED") {
+        hash<auto> tr = tp.callFunction("try_open", conn);
+        r.trusted_desc = tr.desc;
+    }
+    rv += r;
 }
 print(make_json(rv) + "\n");

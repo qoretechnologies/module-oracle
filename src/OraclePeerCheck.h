@@ -134,13 +134,23 @@ public:
                 if (!mgr) {
                     continue;
                 }
+                ExceptionSink check_xsink;
                 bool ok = mgr->checkNetworkAccess(reinterpret_cast<struct sockaddr*>(&addr), len, QSEC_NET_TCP,
-                    xsink);
+                    &check_xsink);
                 mgr->deref(xsink);
                 if (!ok) {
-                    if (*xsink) {
-                        xsink->appendLastDescription(" (the Oracle client was connected there, possibly by a "
-                            "redirect of the listener; the connection is refused before the login)");
+                    if (qore_dbi_msg_restricted()) {
+                        check_xsink.clear();
+                        xsink->raiseException("NETWORK-ACCESS-DENIED", "the oracle connection is denied by the sandbox");
+                    } else {
+                        if (check_xsink) {
+                            check_xsink.appendLastDescription(" (the Oracle client was connected there, possibly by a "
+                                "redirect of the listener; the connection is refused before the login)");
+                            xsink->assimilate(check_xsink);
+                        } else {
+                            xsink->raiseException("NETWORK-ACCESS-DENIED",
+                                "the oracle connection is denied by the sandbox");
+                        }
                     }
                     return -1;
                 }

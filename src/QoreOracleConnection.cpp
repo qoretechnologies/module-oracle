@@ -852,14 +852,19 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // therefore in all cases all statements will be invalidated and closed when we lose a connection
     // we can only recover a plain "exec" or "select" call
     if (ds.activeTransaction()) {
-        // the original error is included, so that callers can see why the transaction was lost
-        std::string msg = remove_trailing_newlines((char*)errbuf);
-        redact(msg);
         QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
         arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
-        xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
-            "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
-            msg.c_str());
+        if (qore_dbi_msg_restricted()) {
+            xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
+                "lost while in a transaction; %s", oracle_lost_transaction(call));
+        } else {
+            // the original error is included, so that callers can see why the transaction was lost
+            std::string msg = remove_trailing_newlines((char*)errbuf);
+            redact(msg);
+            xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
+                "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
+                msg.c_str());
+        }
     }
 
     if (owner_reconnects) {
@@ -982,6 +987,34 @@ void QoreOracleConnection::raiseMaskedException(ExceptionSink* xsink, const char
 }
 
 int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink) {
+    // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
+    // without Oracle client, TNS, or server text; when no connection was made and the error is not a server refusal,
+    // omit alterr as well so client/TNS codes cannot distinguish unknown host from no listener (qore#10174)
+    if (qore_dbi_msg_restricted()) {
+        if (in_logon) {
+            if (qore_oracle_is_server_connect_refusal(errcode)) {
+                QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
+                arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the oracle server refused the connection (ORA-%05d)", (int)errcode);
+            } else {
+                xsink->raiseException("DBI:ORACLE:OCI-ERROR", "cannot connect to the oracle server");
+            }
+            return -1;
+        }
+        if (lost || qore_oracle_is_connection_lost(errcode)) {
+            QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
+            if (errcode > 0) {
+                arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the connection to the oracle server was lost (ORA-%05d)", (int)errcode);
+            } else {
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the connection to the oracle server was lost");
+            }
+            return -1;
+        }
+    }
     // add ORA-xxxxx code to exception in arg hash in the "alterr" key
     // the description does not name the connection's values (user name, password, database), and they are masked in
     // the message of the Oracle client or server, which can name them (ex: a service name or a schema)

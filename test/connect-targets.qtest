@@ -223,13 +223,15 @@ IFILE = included.ora
 
     private assertDenied(hash<auto> r, string label) {
         assertEq("NETWORK-ACCESS-DENIED", r.err, label + ": " + make_json(r));
-        assertEq(-1, (r.desc ?? "").find("cannot be checked"), label + ": denied by the policy, not refused: "
+        assertEq("the oracle connection is denied by the sandbox", r.desc, label + ": restricted neutral refusal");
+        assertEq(-1, (r.trusted_desc ?? "").find("cannot be checked"), label + ": denied by the policy, not refused: "
             + make_json(r));
     }
 
     private assertRefused(hash<auto> r, string reason, string label) {
         assertEq("NETWORK-ACCESS-DENIED", r.err, label + ": " + make_json(r));
-        assertNeq(-1, (r.desc ?? "").find(reason), label + ": " + make_json(r));
+        assertEq("the oracle connection is denied by the sandbox", r.desc, label + ": restricted neutral refusal");
+        assertNeq(-1, (r.trusted_desc ?? "").find(reason), label + ": trusted reason: " + make_json(r));
     }
 
     private writeFile(string path, string data) {
