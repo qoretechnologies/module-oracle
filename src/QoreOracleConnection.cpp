@@ -772,8 +772,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
     // ORA-03113 and ORA-03114 are lost connections
     // issue #802: ORA-01041 is only raised due to a bug in Oracle pre 12c
-    // ORA-12170: connect timeout; count as lost without waiting on another ping (qore#10174)
-    if (errcode == 3113 || errcode == 3114 || errcode == 1041 || errcode == 12170)
+    if (errcode == 3113 || errcode == 3114 || errcode == 1041)
         ping = 0;
 
     // ORA-12609: the connection's receive timeout (the "recv-timeout" option) ended the call; the client and the

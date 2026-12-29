@@ -261,9 +261,9 @@ hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
             assertRegex("ORA-00942", sb.desc);
         }
 
-        # 3b. Non-timeout link / kill error codes raised on a GOOD working connection (OCIPing succeeds) keep their
-        #     statement error text instead of falsely reporting a lost connection
-        foreach int code in (31, 3150, 12547) {
+        # 3b. Link / kill / TNS error codes raised on a GOOD working connection (OCIPing succeeds) keep their
+        #     statement error text instead of falsely reporting a lost connection (including ORA-12170)
+        foreach int code in (31, 3150, 12170, 12547) {
             string plsql = sprintf("declare e exception; pragma exception_init(e, -%d); begin raise e; end;", code);
             hash<ExceptionInfo> sb = p.callFunction("select_ex", parsed, plsql);
             assertEq("DBI:ORACLE:OCI-ERROR", sb.err, sprintf("ORA-%05d on good conn", code));
@@ -271,6 +271,124 @@ hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
             assertRegex(sprintf("ORA-%05d", code), sb.desc, sprintf("ORA-%05d text preserved", code));
             assertFalse(sb.desc.find("was lost") >= 0,
                 sprintf("ORA-%05d on good conn must not claim lost: %y", code, sb.desc));
+        }
+
+        # 3c. ORA-12170 raised on a good direct connection (trusted and restricted):
+        #     (a) in a transaction: row and session stay intact, OCI-ERROR (not TRANSACTION-ERROR);
+        #     (b) outside a transaction with autonomous insert+commit+raise: runs ONCE (not retried)
+        {
+            string tbl = sprintf("qore_t10174_%d", getpid());
+            Datasource adm(parsed);
+            adm.open();
+            on_exit {
+                try {
+                    adm.exec("drop table " + tbl);
+                } catch () {
+                }
+                try {
+                    adm.close();
+                } catch () {
+                }
+            }
+            adm.exec("create table " + tbl + " (id number)");
+            adm.commit();
+
+            string raise12170 = "declare e exception; pragma exception_init(e, -12170); begin raise e; end;";
+            string auto12170 = sprintf(
+                "declare pragma autonomous_transaction; e exception; pragma exception_init(e, -12170); "
+                "begin insert into %s values (1); commit; raise e; end;", tbl);
+
+            # trusted caller
+            {
+                Datasource ds(parsed);
+                ds.open();
+                on_exit {
+                    try {
+                        ds.rollback();
+                    } catch () {
+                    }
+                    try {
+                        ds.close();
+                    } catch () {
+                    }
+                }
+                # (a) in a transaction
+                ds.exec("insert into " + tbl + " values (42)");
+                hash<ExceptionInfo> ex1;
+                try {
+                    ds.exec(raise12170);
+                    fail("expected ORA-12170");
+                } catch (hash<ExceptionInfo> ex) {
+                    ex1 = ex;
+                }
+                assertEq("DBI:ORACLE:OCI-ERROR", ex1.err, "trusted ORA-12170 in tx is OCI-ERROR");
+                assertEq("OCI-12170", ex1.arg.alterr);
+                assertEq(1, ds.selectRow("select count(*) c from " + tbl + " where id = 42").c,
+                    "trusted ORA-12170 in tx preserved uncommitted row and session");
+                ds.rollback();
+
+                # (b) outside a transaction: autonomous insert+commit+raise runs ONCE
+                hash<ExceptionInfo> ex2;
+                try {
+                    ds.exec(auto12170);
+                    fail("expected ORA-12170");
+                } catch (hash<ExceptionInfo> ex) {
+                    ex2 = ex;
+                }
+                assertEq("DBI:ORACLE:OCI-ERROR", ex2.err);
+                assertEq(1, ds.selectRow("select count(*) c from " + tbl + " where id = 1").c,
+                    "trusted ORA-12170 autonomous block ran once (not retried)");
+                ds.exec("delete from " + tbl);
+                ds.commit();
+            }
+
+            # restricted caller
+            {
+                Datasource ds = p.callFunction("open_ds", parsed);
+                on_exit {
+                    try {
+                        ds.rollback();
+                    } catch () {
+                    }
+                    try {
+                        ds.close();
+                    } catch () {
+                    }
+                }
+                # (a) in a transaction
+                ds.exec("insert into " + tbl + " values (42)");
+                hash<ExceptionInfo> ex1 = p.callFunction("ds_select_ex", ds, raise12170);
+                assertEq("DBI:ORACLE:OCI-ERROR", ex1.err, "restricted ORA-12170 in tx is OCI-ERROR");
+                assertEq("OCI-12170", ex1.arg.alterr);
+                assertFalse(ex1.desc.find("was lost") >= 0);
+                assertEq(1, ds.selectRow("select count(*) c from " + tbl + " where id = 42").c,
+                    "restricted ORA-12170 in tx preserved uncommitted row and session");
+                ds.rollback();
+
+                # (b) outside a transaction: autonomous insert+commit+raise runs ONCE
+                hash<ExceptionInfo> ex2 = p.callFunction("ds_select_ex", ds, auto12170);
+                assertEq("DBI:ORACLE:OCI-ERROR", ex2.err);
+                assertEq(1, ds.selectRow("select count(*) c from " + tbl + " where id = 1").c,
+                    "restricted ORA-12170 autonomous block ran once (not retried)");
+                ds.exec("delete from " + tbl);
+                ds.commit();
+            }
+        }
+
+        # 3d. ocilib error on a GOOD connection for a restricted caller redacts connection values (username)
+        if (parsed.user.val()) {
+            Datasource ds = p.callFunction("open_ds", parsed);
+            on_exit {
+                try {
+                    ds.close();
+                } catch () {
+                }
+            }
+            string bad_type = sprintf("NOSUCH_%s_10174", parsed.user);
+            hash<ExceptionInfo> sb = p.callFunction("ds_bind_coll_ex", ds, bad_type, ("a",));
+            assertEq("ORACLE-OCI-ERROR", sb.err);
+            assertFalse(sb.desc.find(parsed.user) >= 0,
+                sprintf("restricted ocilib error on good conn must redact username: %y", sb.desc));
         }
 
         # 4. Working connection dropped mid-session -> lost-connection neutral text
@@ -299,10 +417,11 @@ hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
         }
 
         # 5. ocilib call (collection type lookup) on a cut connection through the proxy: restricted gets neutral text
-        #    and terminates cleanly (no recursive OCI_Ping into ocilib_err_handler); trusted gets ORA text and ends
+        #    for BOTH an existing type and a non-existent type (never ORA-22303 library text), and terminates cleanly;
+        #    trusted gets ORA text and ends cleanly
         if (parsed.host.val()) {
-            # restricted
-            {
+            # restricted: existing type AND non-existent type on a cut connection
+            foreach string tname in ("SYS.ODCIVARCHAR2LIST", "NOSUCHT10174") {
                 hash<auto> px = startDropProxy(parsed.host, parsed.port ?? 1521);
                 hash<auto> pxcfg = {
                     "type": "oracle",
@@ -319,10 +438,11 @@ hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
                 }
                 px.stop.push(True);
                 px.done.waitForZero();
-                hash<ExceptionInfo> sb = p.callFunction("ds_bind_coll_ex", ds, "SYS.ODCIVARCHAR2LIST", ("a",));
-                assertRegex("^(ORACLE-OCI-ERROR|DBI:ORACLE:OCI-ERROR)$", sb.err);
-                assertRegex("^the connection to the oracle server was lost( \\(ORA-[0-9]{5}\\))?$", sb.desc);
-                assertFalse(sb.desc.find("end-of-file") >= 0);
+                hash<ExceptionInfo> sb = p.callFunction("ds_bind_coll_ex", ds, tname, ("a",));
+                assertRegex("^(ORACLE-OCI-ERROR|DBI:ORACLE:OCI-ERROR)$", sb.err, tname);
+                assertRegex("^the connection to the oracle server was lost( \\(ORA-[0-9]{5}\\))?$", sb.desc, tname);
+                assertFalse(sb.desc.find("end-of-file") >= 0, tname);
+                assertFalse(sb.desc.find("not found") >= 0, tname + ": must not leak ORA-22303 library text");
             }
             # trusted
             {

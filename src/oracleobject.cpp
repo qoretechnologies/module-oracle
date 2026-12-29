@@ -50,10 +50,11 @@ void ocilib_err_handler(OCI_Error *err, ExceptionSink* xsink) {
          ? static_cast<const QoreOracleConnection*>(con->usrdata) : nullptr;
       if (qore_dbi_msg_restricted()) {
          bool conn_lost = qconn && qconn->isLost();
-         if (!conn_lost && qore_oracle_is_connection_lost(ocicode)) {
-            // ORA-12609 (receive timeout) and ORA-12170 (connect timeout) leave the connection out of step or timed
-            // out; count them as lost without waiting on a ping (qore#10174)
-            if (ocicode == 12609 || ocicode == 12170 || !con || !con->cxt || !con->err) {
+         if (!conn_lost) {
+            // ORA-12609 (receive timeout) leaves the connection out of step; count it as lost without waiting on a
+            // ping. For every other error code, check the connection directly with OCIPing() so a broken connection
+            // never surfaces library/server text (e.g. ORA-22303) to a restricted caller (qore#10174).
+            if (ocicode == 12609 || !con || !con->cxt || !con->err) {
                conn_lost = true;
             } else {
                // Call OCIPing() directly without the ocilib wrapper so a failed ping never raises through
