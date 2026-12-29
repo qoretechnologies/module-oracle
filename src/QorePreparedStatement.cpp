@@ -2109,16 +2109,17 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         return -1;
     }
 
-    int status;
-    status = OCI_ERROR;
+    int status = OCI_ERROR;
+    bool cancelled = false;
     {
         // Register cancel callback for interruptible execution
         QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-        if (!cancel_helper.checkCancel(xsink, "executing Oracle statement")) {
+        cancelled = cancel_helper.checkCancel(xsink, "executing Oracle statement");
+        if (!cancelled) {
             status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, iters, 0, 0, 0, OCI_DEFAULT | oci_flags);
         }
     }
-    if (*xsink) {
+    if (cancelled) {
         return -1;
     }
 
@@ -2146,14 +2147,16 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
             return -1;
         }
         status = OCI_ERROR;
+        cancelled = false;
         {
             // Register cancel callback for interruptible execution (retry after reconnect)
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            if (!cancel_helper.checkCancel(xsink, "executing Oracle statement")) {
+            cancelled = cancel_helper.checkCancel(xsink, "executing Oracle statement");
+            if (!cancelled) {
                 status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, iters, 0, 0, 0, OCI_DEFAULT | oci_flags);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         if (status && conn.checkerr(status, who, xsink, nullptr, &call)) {

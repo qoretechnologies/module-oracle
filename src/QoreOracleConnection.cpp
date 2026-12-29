@@ -1173,13 +1173,15 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
 
    /* log on */
    rc = OCI_ERROR;
+   bool cancelled = false;
    {
        QoreOracleCancelHelper cancel_helper(svchp, errhp);
-       if (!cancel_helper.checkCancel(xsink, "starting the Oracle session")) {
+       cancelled = cancel_helper.checkCancel(xsink, "starting the Oracle session");
+       if (!cancelled) {
            rc = OCISessionBegin(svchp, errhp, usrhp, OCI_CRED_RDBMS, OCI_DEFAULT);
        }
    }
-   if (*xsink || qore_check_cancel(xsink, "starting the Oracle session")) {
+   if (cancelled || qore_check_cancel(xsink, "starting the Oracle session")) {
        return -1;
    }
    if (checkerr(rc, "QoreOracleConnection::logon() session begin", xsink)) {
@@ -1218,13 +1220,15 @@ int QoreOracleConnection::commit(ExceptionSink* xsink) {
       return -1;
    }
    sword rc = OCI_ERROR;
+   bool cancelled = false;
    {
       QoreOracleCancelHelper cancel_helper(svchp, errhp);
-      if (!cancel_helper.checkCancel(xsink, "committing Oracle transaction")) {
+      cancelled = cancel_helper.checkCancel(xsink, "committing Oracle transaction");
+      if (!cancelled) {
          rc = OCITransCommit(svchp, errhp, (ub4) 0);
       }
    }
-   if (*xsink) {
+   if (cancelled) {
       return -1;
    }
    OracleCommitCall call(OracleCommitKind::Commit);
@@ -1255,13 +1259,15 @@ int QoreOracleConnection::rollback(ExceptionSink* xsink) {
       return -1;
    }
    sword rc = OCI_ERROR;
+   bool cancelled = false;
    {
       QoreOracleCancelHelper cancel_helper(svchp, errhp);
-      if (!cancel_helper.checkCancel(xsink, "rolling back Oracle transaction")) {
+      cancelled = cancel_helper.checkCancel(xsink, "rolling back Oracle transaction");
+      if (!cancelled) {
          rc = OCITransRollback(svchp, errhp, (ub4) 0);
       }
    }
-   if (*xsink) {
+   if (cancelled) {
       return -1;
    }
    return checkerr(rc, "QoreOracleConnection:rollback()", xsink);
@@ -1330,13 +1336,15 @@ BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *x
     LobReadCtx ctx{*b, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
     sword rc = OCI_ERROR;
+    bool cancelled = false;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        if (!cancel_helper.checkCancel(xsink, "reading Oracle BLOB")) {
+        cancelled = cancel_helper.checkCancel(xsink, "reading Oracle BLOB");
+        if (!cancelled) {
             rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readBlobCallback, 0, 0);
         }
     }
-    if (*xsink) {
+    if (cancelled) {
         return nullptr;
     }
     if (ctx.exceeded) {
@@ -1368,13 +1376,15 @@ QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEn
     LobReadCtx ctx{*str, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
     sword rc = OCI_ERROR;
+    bool cancelled = false;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        if (!cancel_helper.checkCancel(xsink, "reading Oracle CLOB")) {
+        cancelled = cancel_helper.checkCancel(xsink, "reading Oracle CLOB");
+        if (!cancelled) {
             rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readClobCallback, (ub2)charsetid, 0);
         }
     }
-    if (*xsink) {
+    if (cancelled) {
         return nullptr;
     }
     if (ctx.exceeded) {
@@ -1397,13 +1407,15 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
     oraub8 amtp = buflen;
     if (buflen <= LOB_BLOCK_SIZE) {
         sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            if (!cancel_helper.checkCancel(xsink, "writing Oracle LOB")) {
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
                 rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         return checkerr(rc, desc, xsink);
@@ -1439,13 +1451,15 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
         memcpy(dbuf, ((char*)bufp) + offset, len);
 
         sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            if (!cancel_helper.checkCancel(xsink, "writing Oracle LOB")) {
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
                 rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);
@@ -1467,13 +1481,15 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
     ub4 amtp = buflen;
     if (buflen <= LOB_BLOCK_SIZE) {
         sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            if (!cancel_helper.checkCancel(xsink, "writing Oracle LOB")) {
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
                 rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         return checkerr(rc, desc, xsink);
@@ -1509,13 +1525,15 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
         memcpy(dbuf, ((char*)bufp) + offset, len);
 
         sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            if (!cancel_helper.checkCancel(xsink, "writing Oracle LOB")) {
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
                 rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);

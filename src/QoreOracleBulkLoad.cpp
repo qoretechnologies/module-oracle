@@ -365,13 +365,15 @@ public:
         }
 
         OCI_TypeInfo* type_info = nullptr;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            if (!cancel_helper.checkCancel(xsink, "reading Oracle table metadata")) {
+            cancelled = cancel_helper.checkCancel(xsink, "reading Oracle table metadata");
+            if (!cancelled) {
                 type_info = OCI_TypeInfoGet2(&conn.ocilib, conn.ocilib_cn, table->c_str(), OCI_TIF_TABLE, xsink);
             }
         }
-        if (*xsink) {
+        if (cancelled || *xsink) {
             return -1;
         }
         if (!type_info) {
@@ -563,13 +565,15 @@ public:
             return -1;
         }
         sword prep_rc = OCI_ERROR;
+        cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            if (!cancel_helper.checkCancel(xsink, "preparing Oracle direct-path load")) {
+            cancelled = cancel_helper.checkCancel(xsink, "preparing Oracle direct-path load");
+            if (!cancelled) {
                 prep_rc = OCIDirPathPrepare(ctx, conn.svchp, conn.errhp);
             }
         }
-        if (*xsink || conn.checkerr(prep_rc, "QoreOracleBulkLoadState::initialize() OCIDirPathPrepare", xsink)) {
+        if (cancelled || conn.checkerr(prep_rc, "QoreOracleBulkLoadState::initialize() OCIDirPathPrepare", xsink)) {
             return -1;
         }
         prepared = true;
@@ -777,13 +781,15 @@ private:
             return -1;
         }
         sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            if (!cancel_helper.checkCancel(xsink, "loading Oracle direct-path stream")) {
+            cancelled = cancel_helper.checkCancel(xsink, "loading Oracle direct-path stream");
+            if (!cancelled) {
                 rc = OCIDirPathLoadStream(ctx, stream_handle, conn.errhp);
             }
         }
-        if (*xsink) {
+        if (cancelled) {
             return -1;
         }
         if (rc == OCI_SUCCESS) {
@@ -833,13 +839,15 @@ private:
                 return -1;
             }
             sword rc = OCI_ERROR;
+            bool cancelled = false;
             {
                 QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-                if (!cancel_helper.checkCancel(xsink, "converting Oracle direct-path array")) {
+                cancelled = cancel_helper.checkCancel(xsink, "converting Oracle direct-path array");
+                if (!cancelled) {
                     rc = OCIDirPathColArrayToStream(array, ctx, stream_handle, conn.errhp, row_count, row_offset);
                 }
             }
-            if (*xsink) {
+            if (cancelled) {
                 return -1;
             }
             if (rc == OCI_SUCCESS_WITH_INFO) {
