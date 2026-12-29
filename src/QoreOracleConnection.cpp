@@ -837,7 +837,8 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         if (call && oracle_outcome_unknown(errcode)) {
             call->setUnknown();
         }
-        doException(who, errbuf, errcode, xsink);
+        // ping confirmed the connection is alive: treat as an ordinary statement error (qore#10174)
+        doException(who, errbuf, errcode, xsink, true);
         return false;
     }
 
@@ -986,10 +987,12 @@ void QoreOracleConnection::raiseMaskedException(ExceptionSink* xsink, const char
     xsink->raiseException(err, new QoreStringNode(desc.c_str(), desc.size(), QCS_DEFAULT));
 }
 
-int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink) {
+int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink,
+        bool conn_alive) {
     // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
     // without Oracle client, TNS, or server text; when no connection was made and the error is not a server refusal,
-    // omit alterr as well so client/TNS codes cannot distinguish unknown host from no listener (qore#10174)
+    // omit alterr as well so client/TNS codes cannot distinguish unknown host from no listener; when a ping
+    // confirmed the connection is still alive (conn_alive == true), keep ordinary statement errors (qore#10174)
     if (qore_dbi_msg_restricted()) {
         if (in_logon) {
             if (qore_oracle_is_server_connect_refusal(errcode)) {
@@ -1002,7 +1005,7 @@ int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4
             }
             return -1;
         }
-        if (lost || qore_oracle_is_connection_lost(errcode)) {
+        if (lost || (!conn_alive && qore_oracle_is_connection_lost(errcode))) {
             QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
             if (errcode > 0) {
                 arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);

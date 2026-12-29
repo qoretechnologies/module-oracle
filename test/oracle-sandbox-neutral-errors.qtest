@@ -243,6 +243,18 @@ hash<ExceptionInfo> sub ds_select_ex(Datasource ds, string sql) {
             assertRegex("ORA-00942", sb.desc);
         }
 
+        # 3b. Link / kill / TNS error codes raised on a GOOD working connection (OCI_Ping succeeds) keep their
+        #     statement error text instead of falsely reporting a lost connection
+        foreach int code in (31, 3150, 12170, 12547) {
+            string plsql = sprintf("declare e exception; pragma exception_init(e, -%d); begin raise e; end;", code);
+            hash<ExceptionInfo> sb = p.callFunction("select_ex", parsed, plsql);
+            assertEq("DBI:ORACLE:OCI-ERROR", sb.err, sprintf("ORA-%05d on good conn", code));
+            assertEq(sprintf("OCI-%05d", code), sb.arg.alterr, sprintf("ORA-%05d alterr", code));
+            assertRegex(sprintf("ORA-%05d", code), sb.desc, sprintf("ORA-%05d text preserved", code));
+            assertFalse(sb.desc.find("was lost") >= 0,
+                sprintf("ORA-%05d on good conn must not claim lost: %y", code, sb.desc));
+        }
+
         # 4. Working connection dropped mid-session -> lost-connection neutral text
         if (parsed.host.val()) {
             hash<auto> px = startDropProxy(parsed.host, parsed.port ?? 1521);

@@ -48,14 +48,27 @@ void ocilib_err_handler(OCI_Error *err, ExceptionSink* xsink) {
       OCI_Connection* con = err->con ? err->con : (err->stmt ? err->stmt->con : nullptr);
       const QoreOracleConnection* qconn = (con && con->usrdata)
          ? static_cast<const QoreOracleConnection*>(con->usrdata) : nullptr;
-      if (qore_dbi_msg_restricted() && ((qconn && qconn->isLost()) || qore_oracle_is_connection_lost(ocicode))) {
-         if (ocicode > 0) {
-            xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost (ORA-%05d)",
-               ocicode);
-         } else {
-            xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost");
+      if (qore_dbi_msg_restricted()) {
+         bool conn_lost = qconn && qconn->isLost();
+         if (!conn_lost && qore_oracle_is_connection_lost(ocicode)) {
+            if (qconn && con) {
+               ExceptionSink xsink2;
+               int ping = OCI_Ping(&const_cast<QoreOracleConnection*>(qconn)->ocilib, con, &xsink2);
+               xsink2.clear();
+               conn_lost = !ping;
+            } else {
+               conn_lost = true;
+            }
          }
-         return;
+         if (conn_lost) {
+            if (ocicode > 0) {
+               xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost (ORA-%05d)",
+                  ocicode);
+            } else {
+               xsink->raiseException("ORACLE-OCI-ERROR", "the connection to the oracle server was lost");
+            }
+            return;
+         }
       }
       QoreStringNodeHolder desc(new QoreStringNode);
       if (ocicode)

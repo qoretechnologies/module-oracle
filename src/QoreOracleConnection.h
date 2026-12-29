@@ -64,11 +64,12 @@ static inline bool qore_oracle_is_server_connect_refusal(sb4 code) {
     }
 }
 
-//! returns true if the Oracle error code indicates a lost or terminated connection/session (qore#10174)
+//! returns true if the Oracle error code indicates a lost or terminated connection/session (used when no ping
+//! confirmed the connection is still alive; excludes codes like ORA-00031 and ORA-03150 that occur on a good
+//! connection; qore#10174)
 static inline bool qore_oracle_is_connection_lost(sb4 code) {
     switch (code) {
         case 28:    // ORA-00028: your session has been killed
-        case 31:    // ORA-00031: session marked for kill
         case 1012:  // ORA-01012: not logged on
         case 1033:  // ORA-01033: ORACLE initialization or shutdown in progress
         case 1034:  // ORA-01034: ORACLE not available
@@ -83,7 +84,6 @@ static inline bool qore_oracle_is_connection_lost(sb4 code) {
         case 3114:  // ORA-03114: not connected to ORACLE
         case 3135:  // ORA-03135: connection lost contact
         case 3136:  // ORA-03136: inbound connection timed out
-        case 3150:  // ORA-03150: end-of-file on communication channel for database link
         case 12152: // ORA-12152: TNS: unable to send break message
         case 12170: // ORA-12170: TNS: connect timeout occurred
         case 12537: // ORA-12537: TNS: connection closed
@@ -490,7 +490,8 @@ public:
     //! true while the server handle is attached (between OCIServerAttach() and OCIServerDetach())
     bool server_attached = false;
 
-    DLLLOCAL int doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink);
+    DLLLOCAL int doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink,
+            bool conn_alive = false);
 
     DLLLOCAL int descriptorAlloc(void **descpp, unsigned type, const char *who, ExceptionSink* xsink);
 
