@@ -31,6 +31,8 @@
 
 #include <oci.h>
 
+#include <memory>
+
 class OraResultSet;
 #if defined(QDBI_METHOD_SELECT_COLUMNAR) || defined(QDBI_METHOD_STMT_FETCH_COLUMNAR)
 class QoreColumnarResult;
@@ -61,6 +63,11 @@ struct QoreOracleSimpleStatement {
         assert(stmthp);
         // free OCI handle
         OCIHandleFree(stmthp, OCI_HTYPE_STMT);
+    }
+
+    //! Detaches stmthp without freeing it (used when a nested SQLT_RSET cursor handle stays owned by OraColumnValue)
+    DLLLOCAL void detachHandle() {
+        stmthp = nullptr;
     }
 
     DLLLOCAL int allocate(ExceptionSink* xsink) {
@@ -104,8 +111,10 @@ protected:
         fetch_warned = false;
     //! if the prepared statement can commit
     OracleCommitKind commit_kind = OracleCommitKind::Possible;
-    //! accumulated response bytes for max_response_size enforcement (qore#10299)
-    uint64_t response_bytes = 0;
+    //! accumulated response bytes for max_response_size enforcement; shared across nested SQLT_RSET cursors (qore#10299)
+    std::shared_ptr<uint64_t> response_bytes_counter;
+    //! true when sharing an outer statement's response_bytes_counter (reset() must not zero it)
+    bool shared_response_budget = false;
 
     //! returns if a statement of the given type (OCI_ATTR_STMT_TYPE) can commit
     /** The type is set by the client when the statement is prepared.
@@ -115,8 +124,11 @@ protected:
     DLLLOCAL int setPrefetch(ExceptionSink* xsink, int rows = PREFETCH_DEFAULT);
 
 public:
-    DLLLOCAL QoreOracleStatement(Datasource* ds, OCIStmt* stmthp = nullptr)
-            : QoreOracleSimpleStatement(ds->getPrivateDataRef<QoreOracleConnection>(), stmthp), ds(ds) {
+    DLLLOCAL QoreOracleStatement(Datasource* ds, OCIStmt* stmthp = nullptr,
+            std::shared_ptr<uint64_t> n_counter = nullptr)
+            : QoreOracleSimpleStatement(ds->getPrivateDataRef<QoreOracleConnection>(), stmthp), ds(ds),
+              response_bytes_counter(n_counter ? std::move(n_counter) : std::make_shared<uint64_t>(0)),
+              shared_response_budget(static_cast<bool>(n_counter)) {
     }
 
     DLLLOCAL ~QoreOracleStatement() {
@@ -132,7 +144,19 @@ public:
         is_select = false;
         commit_kind = OracleCommitKind::Possible;
         fetch_done = false;
-        response_bytes = 0;
+        if (!shared_response_budget && response_bytes_counter) {
+            *response_bytes_counter = 0;
+        }
+    }
+
+    DLLLOCAL std::shared_ptr<uint64_t> getResponseBytesCounter() const {
+        return response_bytes_counter;
+    }
+
+    DLLLOCAL void resetResponseBytes() {
+        if (!shared_response_budget && response_bytes_counter) {
+            *response_bytes_counter = 0;
+        }
     }
 
     DLLLOCAL int64 getMaxResponseSize() const {
@@ -145,11 +169,12 @@ public:
             return 0;
         }
         uint64_t ulimit = static_cast<uint64_t>(limit);
-        return response_bytes >= ulimit ? 0 : (ulimit - response_bytes);
+        uint64_t used = *response_bytes_counter;
+        return used >= ulimit ? 0 : (ulimit - used);
     }
 
     DLLLOCAL void consumeResponseBytes(uint64_t bytes) {
-        response_bytes += bytes;
+        *response_bytes_counter += bytes;
     }
 
     //! Checks and accumulates \a bytes against max_response_size (qore#10299)
@@ -159,13 +184,14 @@ public:
             return 0;
         }
         uint64_t ulimit = static_cast<uint64_t>(limit);
-        if (bytes > ulimit - response_bytes) {
+        uint64_t used = *response_bytes_counter;
+        if (used >= ulimit || bytes > ulimit - used) {
             xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
                 "Oracle query result exceeded max_response_size limit of %lld bytes",
                 static_cast<long long>(limit));
             return -1;
         }
-        response_bytes += bytes;
+        *response_bytes_counter = used + bytes;
         return 0;
     }
 

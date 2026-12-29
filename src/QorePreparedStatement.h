@@ -284,7 +284,9 @@ protected:
 public:
     //DLLLOCAL QorePreparedStatement(Datasource* ods, const QoreString* ostr, const QoreListNode* args, ExceptionSink* n_xsink, bool doBinding = true);
 
-    DLLLOCAL QorePreparedStatement(Datasource* ods, OCIStmt* stmthp = nullptr) : QoreOracleStatement(ods, stmthp) {
+    DLLLOCAL QorePreparedStatement(Datasource* ods, OCIStmt* stmthp = nullptr,
+            std::shared_ptr<uint64_t> n_counter = nullptr)
+            : QoreOracleStatement(ods, stmthp, std::move(n_counter)) {
     }
 
     DLLLOCAL ~QorePreparedStatement() {

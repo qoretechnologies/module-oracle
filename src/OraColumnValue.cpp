@@ -255,14 +255,20 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
 
         case SQLT_RSET: {
             if (!alt_output) {
-                QoreOracleStatement tstmt(stmt.getDatasource(), (OCIStmt*)buf.takePtr());
-                if (horizontal)
-                    return tstmt.fetchRows(xsink);
-                return tstmt.fetchColumns(false, xsink);
+                QoreOracleStatement tstmt(stmt.getDatasource(), (OCIStmt*)buf.ptr,
+                    stmt.getResponseBytesCounter());
+                QoreValue rv = horizontal
+                    ? QoreValue(tstmt.fetchRows(xsink))
+                    : QoreValue(tstmt.fetchColumns(false, xsink));
+                // Keep buf.ptr owned by OraColumnValue so subsequent outer rows can fetch into the bound OCIStmt*
+                tstmt.detachHandle();
+                return rv;
             }
             else {
-                // return an SQLStatement object
-                return stmt.getDatasource()->getSQLStatementObjectForResultSet(new QorePreparedStatement(stmt.getDatasource(), (OCIStmt*)buf.takePtr()));
+                // return an SQLStatement object sharing the outer statement's response-size counter (qore#10299)
+                return stmt.getDatasource()->getSQLStatementObjectForResultSet(
+                    new QorePreparedStatement(stmt.getDatasource(), (OCIStmt*)buf.takePtr(),
+                        stmt.getResponseBytesCounter()));
             }
         }
 
@@ -282,7 +288,7 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 //printd(5, "OraColumnValue::getValue() allocated OBJECT: %p\n", buf.oraObj);
                 if (*pp_ind == OCI_IND_NULL || *pp_ind == OCI_IND_BADNULL)
                     return null();
-                return objToQore(conn, buf.oraObj, xsink);
+                return objToQore(conn, buf.oraObj, xsink, &stmt);
             }
             else {
                 assert(subdtype == SQLT_NTY_COLLECTION);
@@ -292,7 +298,7 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 //printd(5, "OraColumnValue::getValue() allocated COLLECTION: %p\n", buf.oraColl);
                 if (*pp_ind == OCI_IND_NULL || *pp_ind == OCI_IND_BADNULL)
                     return null();
-                return collToQore(conn, buf.oraColl, xsink);
+                return collToQore(conn, buf.oraColl, xsink, &stmt);
             }
             break;
         } // SQLT_NTY

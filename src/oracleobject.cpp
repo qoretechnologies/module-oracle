@@ -679,8 +679,10 @@ const char* get_typinf_name(OCI_Object* obj) {
     return obj->typinf->name;
 }
 
-QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSink* xsink) {
+QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSink* xsink,
+        QoreOracleStatement* budget_stmt) {
     ReferenceHolder<QoreHashNode> rv(new QoreHashNode(autoTypeInfo), xsink);
+    const bool check_budget = budget_stmt && budget_stmt->getMaxResponseSize() > 0;
 
     int n = OCI_TypeInfoGetColumnCount2(&conn->ocilib, obj->typinf);
     if (!n) {
@@ -699,6 +701,10 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
         if (!cname) {
             if (!*xsink)
                 conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to retrieve column name for column %d (%s)", get_typinf_schema(obj), get_typinf_name(obj), i, col->name);
+            return nullptr;
+        }
+
+        if (check_budget && budget_stmt->accountResponseBytes(8, xsink)) {
             return nullptr;
         }
 
@@ -725,6 +731,9 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                         conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to retrieve string value for attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), cname);
                     return nullptr;
                 }
+                if (check_budget && budget_stmt->accountResponseBytes(strlen(str), xsink)) {
+                    return nullptr;
+                }
                 rv->setKeyValue(cname, new QoreStringNode(str, conn->ds.getQoreEncoding()), xsink);
                 break;
             }
@@ -749,6 +758,9 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                                 "objToQore() converting NUMERIC value to text", xsink))
                     return nullptr;
                 buf[bs] = 0;
+                if (check_budget && budget_stmt->accountResponseBytes(static_cast<uint64_t>(bs), xsink)) {
+                    return nullptr;
+                }
 
                 // convert oracle numeric value to Qore value according to connection options
                 QoreValue nv;
@@ -774,6 +786,9 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                 int64 i = OCI_ObjectGetBigInt2(&conn->ocilib, obj, cname, xsink);
                 if (*xsink)
                     return nullptr;
+                if (check_budget && budget_stmt->accountResponseBytes(sizeof(int64), xsink)) {
+                    return nullptr;
+                }
                 //printd(5, "objToQore() i: %lld\n", i);
                 rv->setKeyValue(cname, i, xsink);
                 break;
@@ -791,6 +806,9 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                 double d = OCI_ObjectGetDouble2(&conn->ocilib, obj, cname, xsink);
                 if (*xsink)
                     return nullptr;
+                if (check_budget && budget_stmt->accountResponseBytes(sizeof(double), xsink)) {
+                    return nullptr;
+                }
                 rv->setKeyValue(cname, d, xsink);
                 break;
             }
@@ -896,6 +914,10 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                         conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to retrieve length for LOB attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), cname);
                     return nullptr;
                 }
+                // Check max_response_size BEFORE preallocating the full LOB buffer (qore#10299)
+                if (check_budget && budget_stmt->accountResponseBytes(static_cast<uint64_t>(tl), xsink)) {
+                    return nullptr;
+                }
                 if (tl >= (1ll << 32)) {
                     conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s cannot use OCILib LOB APIs to read a LOB of size " QLLD, get_typinf_schema(obj), get_typinf_name(obj), tl);
                     return nullptr;
@@ -915,6 +937,10 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                 if (!OCI_LobRead2(&conn->ocilib, l, (void*)b->getPtr(), &char_len, &byte_len, xsink)) {
                     if (!*xsink)
                         conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to fetch %d bytes for LOB attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), byte_len, cname);
+                    return nullptr;
+                }
+                if (check_budget && is_clob && static_cast<uint64_t>(byte_len) > static_cast<uint64_t>(tl)
+                        && budget_stmt->accountResponseBytes(static_cast<uint64_t>(byte_len) - static_cast<uint64_t>(tl), xsink)) {
                     return nullptr;
                 }
 
@@ -947,7 +973,7 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                             conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to fetch collection attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), cname);
                         return nullptr;
                     }
-                    QoreListNode* n = collToQore(conn, c, xsink);
+                    QoreListNode* n = collToQore(conn, c, xsink, budget_stmt);
                     if (*xsink) {
                         assert(!n);
                         return nullptr;
@@ -961,7 +987,7 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                             conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to fetch object attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), cname);
                         return nullptr;
                     }
-                    QoreHashNode* n = objToQore(conn, o, xsink);
+                    QoreHashNode* n = objToQore(conn, o, xsink, budget_stmt);
                     if (*xsink) {
                         assert(!n);
                         return nullptr;
@@ -1411,8 +1437,10 @@ const char* get_typinf_name(OCI_Coll* obj) {
     return obj->typinf->name;
 }
 
-QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSink *xsink) {
+QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSink *xsink,
+        QoreOracleStatement* budget_stmt) {
     ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
+    const bool check_budget = budget_stmt && budget_stmt->getMaxResponseSize() > 0;
 
     int count = OCI_CollGetSize2(&conn->ocilib, obj, xsink);
     if (*xsink)
@@ -1429,6 +1457,10 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
         if (!e) {
             if (!*xsink)
                 conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to retrieve collection element %d", get_typinf_schema(obj), get_typinf_name(obj), i);
+            return nullptr;
+        }
+
+        if (check_budget && budget_stmt->accountResponseBytes(8, xsink)) {
             return nullptr;
         }
 
@@ -1449,6 +1481,9 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                     conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to retrieve string value for collection element %d", get_typinf_schema(obj), get_typinf_name(obj), i);
                     return nullptr;
                 }
+                if (check_budget && budget_stmt->accountResponseBytes(strlen(str), xsink)) {
+                    return nullptr;
+                }
                 rv->setEntry(rv->size(), new QoreStringNode(str, conn->ds.getQoreEncoding()), xsink);
                 break;
             }
@@ -1458,6 +1493,9 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                     double d = OCI_ElemGetDouble2(&conn->ocilib, e, xsink);
                     if (*xsink)
                         return nullptr;
+                    if (check_budget && budget_stmt->accountResponseBytes(sizeof(double), xsink)) {
+                        return nullptr;
+                    }
                     // float
                     rv->setEntry(rv->size(), d, xsink);
                     break;
@@ -1468,6 +1506,9 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                 int64 i = OCI_ElemGetBigInt2(&conn->ocilib, e, xsink);
                 if (*xsink)
                     return nullptr;
+                if (check_budget && budget_stmt->accountResponseBytes(sizeof(int64), xsink)) {
+                    return nullptr;
+                }
                 //printd(5, "collToQore() i: %lld\n", i);
                 rv->setEntry(rv->size(), i, xsink);
                 break;
@@ -1484,6 +1525,9 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                 double d = OCI_ElemGetDouble2(&conn->ocilib, e, xsink);
                 if (*xsink)
                     return nullptr;
+                if (check_budget && budget_stmt->accountResponseBytes(sizeof(double), xsink)) {
+                    return nullptr;
+                }
                 // float
                 rv->setEntry(rv->size(), d, xsink);
                 break;
@@ -1587,6 +1631,10 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                         conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to retrieve LOB length for collection", get_typinf_schema(obj), get_typinf_name(obj));
                     return 0;
                 }
+                // Check max_response_size BEFORE preallocating the full LOB buffer (qore#10299)
+                if (check_budget && budget_stmt->accountResponseBytes(static_cast<uint64_t>(tl), xsink)) {
+                    return nullptr;
+                }
                 if (tl >= (1ll << 32)) {
                     conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s cannot use OCILib LOB APIs to read a LOB of size " QLLD, get_typinf_schema(obj), get_typinf_name(obj), tl);
                     return nullptr;
@@ -1606,6 +1654,10 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                 if (!OCI_LobRead2(&conn->ocilib, l, (void*)b->getPtr(), &char_len, &byte_len, xsink)) {
                     if (!*xsink)
                         conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to fetch %d bytes for collection", get_typinf_schema(obj), get_typinf_name(obj), byte_len);
+                    return nullptr;
+                }
+                if (check_budget && is_clob && static_cast<uint64_t>(byte_len) > static_cast<uint64_t>(tl)
+                        && budget_stmt->accountResponseBytes(static_cast<uint64_t>(byte_len) - static_cast<uint64_t>(tl), xsink)) {
                     return nullptr;
                 }
 
@@ -1638,7 +1690,7 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                             conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to retrieve COLLECTION element", get_typinf_schema(obj), get_typinf_name(obj));
                         return nullptr;
                     }
-                    QoreListNode* v = collToQore(conn, coll, xsink);
+                    QoreListNode* v = collToQore(conn, coll, xsink, budget_stmt);
                     if (*xsink) {
                         assert(!v);
                         return nullptr;
@@ -1654,7 +1706,7 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                         }
                         return nullptr;
                     }
-                    QoreHashNode* v = objToQore(conn, obj, xsink);
+                    QoreHashNode* v = objToQore(conn, obj, xsink, budget_stmt);
                     if (*xsink) {
                         assert(!v);
                         return nullptr;

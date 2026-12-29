@@ -9,6 +9,7 @@
 #include "ocilib_types.h"
 
 class QoreOracleConnection;
+class QoreOracleStatement;
 
 /*! A ocilib-like error handler to catch OCILIB raised errors
  */
@@ -87,7 +88,8 @@ OCI_Object* objPlaceholderQore(QoreOracleConnection * conn,
  */
 QoreHashNode* objToQore(QoreOracleConnection * conn,
                             OCI_Object * obj,
-                            ExceptionSink *xsink);
+                            ExceptionSink *xsink,
+                            QoreOracleStatement *budget_stmt = nullptr);
 
 
 /* Oracle Named Types - Collections
@@ -137,7 +139,8 @@ OCI_Coll* collPlaceholderQore(QoreOracleConnection * conn,
  */
 QoreListNode* collToQore(QoreOracleConnection *conn,
                          OCI_Coll * obj,
-                         ExceptionSink *xsink);
+                         ExceptionSink *xsink,
+                         QoreOracleStatement *budget_stmt = nullptr);
 
 
 #endif
