@@ -51,13 +51,15 @@ void ocilib_err_handler(OCI_Error *err, ExceptionSink* xsink) {
       if (qore_dbi_msg_restricted()) {
          bool conn_lost = qconn && qconn->isLost();
          if (!conn_lost && qore_oracle_is_connection_lost(ocicode)) {
-            if (qconn && con) {
-               ExceptionSink xsink2;
-               int ping = OCI_Ping(&const_cast<QoreOracleConnection*>(qconn)->ocilib, con, &xsink2);
-               xsink2.clear();
-               conn_lost = !ping;
-            } else {
+            // ORA-12609 (receive timeout) and ORA-12170 (connect timeout) leave the connection out of step or timed
+            // out; count them as lost without waiting on a ping (qore#10174)
+            if (ocicode == 12609 || ocicode == 12170 || !con || !con->cxt || !con->err) {
                conn_lost = true;
+            } else {
+               // Call OCIPing() directly without the ocilib wrapper so a failed ping never raises through
+               // OCI_ExceptionOCI2() back into ocilib_err_handler(); err->str is already populated in err.
+               sword rc = OCIPing(con->cxt, con->err, (ub4)OCI_DEFAULT);
+               conn_lost = (rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO);
             }
          }
          if (conn_lost) {

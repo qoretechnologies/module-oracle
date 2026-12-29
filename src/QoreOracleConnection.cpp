@@ -772,7 +772,8 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
     // ORA-03113 and ORA-03114 are lost connections
     // issue #802: ORA-01041 is only raised due to a bug in Oracle pre 12c
-    if (errcode == 3113 || errcode == 3114 || errcode == 1041)
+    // ORA-12170: connect timeout; count as lost without waiting on another ping (qore#10174)
+    if (errcode == 3113 || errcode == 3114 || errcode == 1041 || errcode == 12170)
         ping = 0;
 
     // ORA-12609: the connection's receive timeout (the "recv-timeout" option) ended the call; the client and the
@@ -824,12 +825,10 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
 
     //dbg();
-    // see if server is connected
-    if (ping == -1 && ocilib_init) {
-        ExceptionSink xsink2;
-        ping = OCI_Ping(&ocilib, ocilib_cn, &xsink2);
-        // do not allow ping exceptions to be propagated to the caller
-        xsink2.clear();
+    // see if server is connected; call OCIPing() directly so a failed ping never invokes ocilib_err_handler()
+    if (ping == -1 && svchp && errhp) {
+        sword rc = OCIPing(svchp, errhp, (ub4)OCI_DEFAULT);
+        ping = (rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO) ? 1 : 0;
     }
 
     if (ping) {
