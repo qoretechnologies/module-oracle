@@ -1298,7 +1298,8 @@ DateTimeNode* QoreOracleConnection::getTimestamp(bool get_tz, OCIDateTime *odt, 
     return DateTimeNode::makeAbsolute(zone, year, month, day, hour, minute, second, ns / 1000);
 }
 
-BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *xsink) {
+BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *xsink,
+        uint64_t* remaining_bytes, int64 max_limit) {
     // check for interrupt before LOB read
     if (qore_check_cancel(xsink)) {
         return nullptr;
@@ -1313,18 +1314,26 @@ BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *x
     ub4 amt = 0;
 
     SimpleRefHolder<BinaryNode> b(new BinaryNode);
+    LobReadCtx ctx{*b, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
     sword rc;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, *b, readBlobCallback, 0, 0);
+        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readBlobCallback, 0, 0);
+    }
+    if (ctx.exceeded) {
+        xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
+            "Oracle query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_limit));
+        return nullptr;
     }
     if (checkerr(rc, "QoreOracleConnection::readBlob()", xsink))
         return nullptr;
     return b.release();
 }
 
-QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink *xsink) {
+QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink *xsink,
+        uint64_t* remaining_bytes, int64 max_limit) {
     // check for interrupt before LOB read
     if (qore_check_cancel(xsink)) {
         return nullptr;
@@ -1338,11 +1347,18 @@ QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEn
     ub4 amt = 0;
 
     QoreStringNodeHolder str(new QoreStringNode(enc));
+    LobReadCtx ctx{*str, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
     sword rc;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, *str, readClobCallback, (ub2)charsetid, 0);
+        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readClobCallback, (ub2)charsetid, 0);
+    }
+    if (ctx.exceeded) {
+        xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
+            "Oracle query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_limit));
+        return nullptr;
     }
     if (checkerr(rc, "QoreOracleConnection::readClob()", xsink))
         return nullptr;

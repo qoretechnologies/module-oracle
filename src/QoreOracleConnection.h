@@ -188,6 +188,50 @@ public:
 
 //! the DBI option that sets the Oracle Net receive timeout of the connection in milliseconds
 #define ORACLE_OPT_RECV_TIMEOUT "recv-timeout"
+#define ORACLE_OPT_MAX_RESPONSE_SIZE "max_response_size"
+
+//! Parses and validates the max_response_size option (non-negative integer or strict base-10 integer string; qore#10299)
+static inline int qore_oracle_parse_max_response_size(const QoreValue& v, int64& limit, ExceptionSink* xsink) {
+    if (v.getType() == NT_INT) {
+        int64 val = v.getAsBigInt();
+        if (val < 0) {
+            xsink->raiseException("ORACLE-OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                static_cast<long long>(val));
+            return -1;
+        }
+        limit = val;
+        return 0;
+    }
+    if (v.getType() == NT_STRING) {
+        QoreStringDataHelper value(v);
+        QoreString str(value.c_str(), value.size(), value.getEncoding());
+        str.trim();
+        const char* s = str.c_str();
+        if (!s || !*s) {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got empty string)");
+            return -1;
+        }
+        if (*s == '-') {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be >= 0 (got '%s')", s);
+            return -1;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long val = strtoll(s, &end, 10);
+        if (errno == ERANGE || !end || end == s || *end != '\0' || val < 0) {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got '%s')", s);
+            return -1;
+        }
+        limit = static_cast<int64>(val);
+        return 0;
+    }
+    xsink->raiseException("ORACLE-OPTION-ERROR",
+        "max_response_size must be a non-negative integer (got type '%s')", v.getTypeName());
+    return -1;
+}
 
 //! the largest receive timeout in milliseconds that the Oracle client accepts (a ub4 value)
 #define ORACLE_RECV_TIMEOUT_MAX 4294967295LL
@@ -688,8 +732,10 @@ public:
         return new QoreStringNode(version_buf);
     }
 
-    DLLLOCAL BinaryNode *readBlob(OCILobLocator *lobp, ExceptionSink* xsink);
-    DLLLOCAL QoreStringNode *readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink* xsink);
+    DLLLOCAL BinaryNode *readBlob(OCILobLocator *lobp, ExceptionSink* xsink,
+            uint64_t* remaining_bytes = nullptr, int64 max_limit = 0);
+    DLLLOCAL QoreStringNode *readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink* xsink,
+            uint64_t* remaining_bytes = nullptr, int64 max_limit = 0);
 
     DLLLOCAL int writeLob(OCILobLocator* lobp, void* bufp, oraub8 buflen, bool clob, const char* desc, ExceptionSink* xsink);
 
@@ -708,6 +754,9 @@ public:
         }
         if (!strcasecmp(opt, ORACLE_OPT_RECV_TIMEOUT)) {
             return setRecvTimeout(val, xsink);
+        }
+        if (!strcasecmp(opt, ORACLE_OPT_MAX_RESPONSE_SIZE)) {
+            return qore_oracle_parse_max_response_size(val, max_response_size, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_TIMEZONE)) {
             assert(val.getType() == NT_STRING);
@@ -735,6 +784,9 @@ public:
         if (!strcasecmp(opt, ORACLE_OPT_RECV_TIMEOUT))
             return (int64)recv_timeout_ms;
 
+        if (!strcasecmp(opt, ORACLE_OPT_MAX_RESPONSE_SIZE))
+            return max_response_size;
+
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         return new QoreStringNode(tz_get_region_name(server_tz));
     }
@@ -751,6 +803,10 @@ public:
     /** @return 0 for OK, -1 if an exception was raised
     */
     DLLLOCAL int applyRecvTimeout(ub4 ms, ExceptionSink* xsink);
+
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return max_response_size;
+    }
 
     DLLLOCAL const AbstractQoreZoneInfo* getTZ() const {
         return server_tz;
@@ -857,20 +913,43 @@ protected:
     std::string session_attr[ORA_SA_COUNT];
     //! true if session_attr reflects the values set on the session; false after every logon
     bool session_info_known = false;
+    //! maximum result size in bytes for a single query (0 = no limit; qore#10299)
+    int64 max_response_size = 0;
+
+    struct LobReadCtx {
+        void* out;
+        uint64_t* remaining;
+        bool exceeded;
+    };
 
     //! Sets one session attribute on the session handle, converting it to the connection's encoding
     DLLLOCAL int setSessionAttr(unsigned attr, const std::string& value, ExceptionSink* xsink);
 
     DLLLOCAL static sb4 readClobCallback(void *sp, CONST dvoid *bufp, ub4 len, ub1 piece) {
         //printd(5, "QoreOracleConnection::readClobCallback(%p, %p, %d, %d)\n", sp, bufp, len, piece);
-        // note: safe; sp is the string node that the caller of OCILobRead() made
-        (reinterpret_cast<QoreStringNode *>(sp))->concat((char*)bufp, len);
+        LobReadCtx* ctx = reinterpret_cast<LobReadCtx*>(sp);
+        if (ctx->remaining) {
+            if (static_cast<uint64_t>(len) > *ctx->remaining) {
+                ctx->exceeded = true;
+                return OCI_ERROR;
+            }
+            *ctx->remaining -= static_cast<uint64_t>(len);
+        }
+        reinterpret_cast<QoreStringNode*>(ctx->out)->concat((char*)bufp, len);
         return OCI_CONTINUE;
     }
 
     DLLLOCAL static sb4 readBlobCallback(void *bp, CONST dvoid *bufp, ub4 len, ub1 piece) {
         //printd(5, "QoreOracleConnection::readBlobCallback(%p, %p, %d, %d)\n", bp, bufp, len, piece);
-        ((BinaryNode*)bp)->append((char*)bufp, len);
+        LobReadCtx* ctx = reinterpret_cast<LobReadCtx*>(bp);
+        if (ctx->remaining) {
+            if (static_cast<uint64_t>(len) > *ctx->remaining) {
+                ctx->exceeded = true;
+                return OCI_ERROR;
+            }
+            *ctx->remaining -= static_cast<uint64_t>(len);
+        }
+        reinterpret_cast<BinaryNode*>(ctx->out)->append((char*)bufp, len);
         return OCI_CONTINUE;
     }
 };

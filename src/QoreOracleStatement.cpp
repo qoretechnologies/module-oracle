@@ -342,24 +342,40 @@ public:
         }
 
         if (column->ind == -1) {
+            if (column->stmt.getMaxResponseSize() > 0 && column->stmt.accountResponseBytes(8, xsink)) {
+                return -1;
+            }
             appendNull();
             return 0;
         }
 
         switch (kind) {
             case OracleColumnarKind::Int64:
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + sizeof(int64), xsink)) {
+                    return -1;
+                }
                 storage->int_values.push_back(column->buf.i8);
                 appendValid();
                 return 0;
 
             case OracleColumnarKind::Float64:
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + sizeof(double), xsink)) {
+                    return -1;
+                }
                 storage->float_values.push_back(column->buf.f8);
                 appendValid();
                 return 0;
 
             case OracleColumnarKind::Decimal128: {
+                const char* s = (const char*)column->buf.ptr;
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + (s ? strlen(s) : 0), xsink)) {
+                    return -1;
+                }
                 QoreBufferDecimal128 value;
-                if (oracle_columnar_parse_decimal128((const char*)column->buf.ptr, column->precision,
+                if (oracle_columnar_parse_decimal128(s, column->precision,
                         column->scale, name.c_str(), value, xsink)) {
                     return -1;
                 }
@@ -369,8 +385,13 @@ public:
             }
 
             case OracleColumnarKind::NumberOptimal: {
+                const char* s = (const char*)column->buf.ptr;
                 int64 value;
-                if (oracle_columnar_parse_int64((const char*)column->buf.ptr, value)) {
+                if (oracle_columnar_parse_int64(s, value)) {
+                    if (column->stmt.getMaxResponseSize() > 0
+                            && column->stmt.accountResponseBytes(8 + (s ? strlen(s) : 0), xsink)) {
+                        return -1;
+                    }
                     storage->int_values.push_back(value);
                     appendValid();
                     return 0;

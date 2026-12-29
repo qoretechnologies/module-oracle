@@ -4,6 +4,16 @@
 
     @tableofcontents
 
+    @section oracle_response_size Result Size Limit (\c max_response_size)
+
+    The \c "max_response_size" option (integer, default: \c 0, meaning no limit; negative values raise
+    \c ORACLE-OPTION-ERROR) limits the size in bytes of a single Oracle query result:
+    - Counting: server payload bytes plus 8 bytes per cell as rows and LOB chunks arrive, matching the \c pgsql driver.
+    - When \c 0 (the default), no limit is enforced and queries run with no additional overhead.
+    - For \c BLOB and \c CLOB columns, the limit is checked inside the streaming \c OCILobRead() callbacks before
+      appending each chunk, aborting the LOB read immediately if it would exceed \c max_response_size and raising
+      \c DBI:ORACLE:RESPONSE-SIZE-ERROR naming \c max_response_size and the limit.
+
     @section oracle_connect_timeouts Connection establishment
 
     Configure Oracle Net timeouts in the connect descriptor used as the datasource's database name:

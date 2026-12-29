@@ -730,6 +730,7 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
    register_plain_option(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
 
    register_plain_option(ORACLE_OPT_RECV_TIMEOUT, "the Oracle Net receive timeout of the connection in milliseconds: a call that waits longer than this for data from the server ends with ORA-12609, and the connection is closed; 0 (the default) means no timeout; see the oracle_cancellation section of the driver documentation", bigIntTypeInfo);
+   register_plain_option(ORACLE_OPT_MAX_RESPONSE_SIZE, "maximum result size in bytes for a single Oracle query (0 = no limit, default: 0); counts server payload bytes plus 8 bytes per cell while rows and LOB chunks arrive", bigIntTypeInfo);
 
    DBID_ORACLE = DBI.registerDriver("oracle", methods, dbi_oracle_caps);
 

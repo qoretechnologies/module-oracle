@@ -2101,6 +2101,9 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         iters = !array_size ? 1 : array_size;
     }
 
+    // reset accumulated response bytes for this execution (qore#10299)
+    response_bytes = 0;
+
     // send the current thread's session attributes with the statement's round trip
     if (conn.applyThreadSessionInfo(xsink)) {
         return -1;

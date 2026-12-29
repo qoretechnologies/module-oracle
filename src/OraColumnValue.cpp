@@ -130,6 +130,10 @@ void OraColumnValue::del(ExceptionSink *xsink) {
 
 QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool destructive) {
     assert(!array);
+    const int64 max_limit = stmt.getMaxResponseSize();
+    if (max_limit > 0 && stmt.accountResponseBytes(8, xsink)) {
+        return QoreValue();
+    }
     // SQL NULL returned
     if (ind == -1)
         return null();
@@ -138,6 +142,9 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
         case SQLT_INT:
         case SQLT_UIN:
             //printd(5, "OraColumnValue::getValue() buf.i8: %lld\n", buf.i8);
+            if (max_limit > 0 && stmt.accountResponseBytes(sizeof(int64), xsink)) {
+                return QoreValue();
+            }
             return buf.i8;
 
         case SQLT_FLT:
@@ -153,39 +160,98 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
 #ifdef SQLT_IBDOUBLE
         case SQLT_IBDOUBLE:
 #endif
+            if (max_limit > 0 && stmt.accountResponseBytes(sizeof(double), xsink)) {
+                return QoreValue();
+            }
             return buf.f8;
 
         case SQLT_DAT:
+            if (max_limit > 0 && stmt.accountResponseBytes(7, xsink)) {
+                return QoreValue();
+            }
             return convert_date_time(buf.date);
 
         case SQLT_TIMESTAMP:
         case SQLT_DATE:
+            if (max_limit > 0 && stmt.accountResponseBytes(11, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getTimestamp(false, buf.odt, xsink);
 
         case SQLT_TIMESTAMP_TZ:
         case SQLT_TIMESTAMP_LTZ:
+            if (max_limit > 0 && stmt.accountResponseBytes(13, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getTimestamp(true, buf.odt, xsink);
 
         case SQLT_INTERVAL_YM:
+            if (max_limit > 0 && stmt.accountResponseBytes(5, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getIntervalYearMonth(buf.oi, xsink);
 
         case SQLT_INTERVAL_DS:
+            if (max_limit > 0 && stmt.accountResponseBytes(11, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getIntervalDaySecond(buf.oi, xsink);
 
         case SQLT_BIN:
         case SQLT_LBI:
-        case SQLT_LVB:
+        case SQLT_LVB: {
             //printd(5, "OraColumnValue::getValue() this=%p SQLT_LVB ptr=%p\n", this, buf.ptr);
-            return stmt.getData()->getBinary((OCIRaw*)buf.ptr);
+            SimpleRefHolder<BinaryNode> bin(stmt.getData()->getBinary((OCIRaw*)buf.ptr));
+            if (max_limit > 0 && bin && stmt.accountResponseBytes(bin->size(), xsink)) {
+                return QoreValue();
+            }
+            return bin.release();
+        }
 
-        case SQLT_CLOB:
+        case SQLT_CLOB: {
+            if (max_limit > 0) {
+                uint64_t rem_before = stmt.getRemainingResponseBytes();
+                uint64_t rem = rem_before;
+                QoreStringNode* s = stmt.getData()->readClob((OCILobLocator*)buf.ptr, stmt.getEncoding(), xsink,
+                    &rem, max_limit);
+                if (!s) {
+                    return QoreValue();
+                }
+                stmt.consumeResponseBytes(rem_before - rem);
+                return s;
+            }
             return stmt.getData()->readClob((OCILobLocator*)buf.ptr, stmt.getEncoding(), xsink);
+        }
 
-        case SQLT_BLOB:
+        case SQLT_BLOB: {
+            if (max_limit > 0) {
+                uint64_t rem_before = stmt.getRemainingResponseBytes();
+                uint64_t rem = rem_before;
+                BinaryNode* b = stmt.getData()->readBlob((OCILobLocator*)buf.ptr, xsink, &rem, max_limit);
+                if (!b) {
+                    return QoreValue();
+                }
+                stmt.consumeResponseBytes(rem_before - rem);
+                return b;
+            }
             return stmt.getData()->readBlob((OCILobLocator*)buf.ptr, xsink);
+        }
 
-        case SQLT_LNG:
-            return buf.lng->takeValue();
+        case SQLT_LNG: {
+            ValueHolder v(buf.lng->takeValue(), xsink);
+            if (max_limit > 0) {
+                uint64_t sz = 0;
+                if (v->getType() == NT_STRING) {
+                    sz = v->get<const QoreStringNode>()->size();
+                } else if (v->getType() == NT_BINARY) {
+                    sz = v->get<const BinaryNode>()->size();
+                }
+                if (stmt.accountResponseBytes(sz, xsink)) {
+                    return QoreValue();
+                }
+            }
+            return v.release();
+        }
 
         case SQLT_RSET: {
             if (!alt_output) {
@@ -243,12 +309,18 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 return QoreValue();
 
             str->terminate(len);
+            if (max_limit > 0 && stmt.accountResponseBytes(len, xsink)) {
+                return QoreValue();
+            }
             return str.release();
         }
 #endif
 
         case SQLT_VNU:
         case SQLT_NUM: {
+            if (max_limit > 0 && stmt.accountResponseBytes(strlen((const char*)buf.ptr), xsink)) {
+                return QoreValue();
+            }
             int nopt = stmt.getData()->getNumberOption();
             switch (nopt) {
                 case OPT_NUM_OPTIMAL:
@@ -271,6 +343,9 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
     //   subsection string_sizes CHAR and VARCHAR2 to Qore String
     if (/*dtype == SQLT_AFC ||*/ dtype == SQLT_AVC)
         remove_trailing_blanks((char *)buf.ptr);
+    if (max_limit > 0 && stmt.accountResponseBytes(strlen((const char*)buf.ptr), xsink)) {
+        return QoreValue();
+    }
     return doReturnString(destructive);
 }
 

@@ -5,6 +5,10 @@
     @tableofcontents
 
     @section oracle3_5_0 oracle Driver Version 3.5.0
+    - added the \c max_response_size datasource option (default \c 0 = no limit) to cap single-query result size
+      (including streaming \c BLOB and \c CLOB reads) and raise \c DBI:ORACLE:RESPONSE-SIZE-ERROR when exceeded
+      (see @ref oracle_response_size, <a href="https://github.com/qoretechnologies/qore/issues/10299">qore#10299</a>)
+    - buffer allocations in LOB and result-column paths now check for out-of-memory before passing buffers to OCI
     - errors of refused, failed, and lost Oracle connections emit fixed neutral text (keeping server error codes
       without Oracle client, TNS, or server diagnostic text, and omitting client/TNS error codes when no connection was
       made) for restricted callers

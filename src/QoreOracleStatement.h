@@ -104,6 +104,8 @@ protected:
         fetch_warned = false;
     //! if the prepared statement can commit
     OracleCommitKind commit_kind = OracleCommitKind::Possible;
+    //! accumulated response bytes for max_response_size enforcement (qore#10299)
+    uint64_t response_bytes = 0;
 
     //! returns if a statement of the given type (OCI_ATTR_STMT_TYPE) can commit
     /** The type is set by the client when the statement is prepared.
@@ -130,6 +132,41 @@ public:
         is_select = false;
         commit_kind = OracleCommitKind::Possible;
         fetch_done = false;
+        response_bytes = 0;
+    }
+
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return conn.getMaxResponseSize();
+    }
+
+    DLLLOCAL uint64_t getRemainingResponseBytes() const {
+        int64 limit = conn.getMaxResponseSize();
+        if (limit <= 0) {
+            return 0;
+        }
+        uint64_t ulimit = static_cast<uint64_t>(limit);
+        return response_bytes >= ulimit ? 0 : (ulimit - response_bytes);
+    }
+
+    DLLLOCAL void consumeResponseBytes(uint64_t bytes) {
+        response_bytes += bytes;
+    }
+
+    //! Checks and accumulates \a bytes against max_response_size (qore#10299)
+    DLLLOCAL int accountResponseBytes(uint64_t bytes, ExceptionSink* xsink) {
+        int64 limit = conn.getMaxResponseSize();
+        if (limit <= 0) {
+            return 0;
+        }
+        uint64_t ulimit = static_cast<uint64_t>(limit);
+        if (bytes > ulimit - response_bytes) {
+            xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
+                "Oracle query result exceeded max_response_size limit of %lld bytes",
+                static_cast<long long>(limit));
+            return -1;
+        }
+        response_bytes += bytes;
+        return 0;
     }
 
     // returns 0=OK, -1=ERROR
