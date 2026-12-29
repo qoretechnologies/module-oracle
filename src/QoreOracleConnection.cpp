@@ -1305,6 +1305,10 @@ BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *x
     }
     // retrieve *LOB data
     void *dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return nullptr;
+    }
     ON_BLOCK_EXIT(free, dbuf);
     ub4 amt = 0;
 
@@ -1326,6 +1330,10 @@ QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEn
         return nullptr;
     }
     void *dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return nullptr;
+    }
     ON_BLOCK_EXIT(free, dbuf);
     ub4 amt = 0;
 
@@ -1359,6 +1367,10 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 
     // retrieve *LOB data
     void* dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return -1;
+    }
     ON_BLOCK_EXIT(free, dbuf);
 
     oraub8 offset = 0;
@@ -1415,6 +1427,10 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 
     // retrieve *LOB data
     void* dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return -1;
+    }
     ON_BLOCK_EXIT(free, dbuf);
 
     ub4 offset = 0;
