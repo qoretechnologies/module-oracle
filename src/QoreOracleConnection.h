@@ -567,6 +567,75 @@ public:
         return DateTimeNode::makeRelative(0, 0, day, hour, minute, second, nanosecond / 1000);
     }
 
+    //! Classifies a relative DateTime as INTERVAL YEAR TO MONTH (is_ym=true) or INTERVAL DAY TO SECOND (is_ym=false)
+    DLLLOCAL static int classifyInterval(const DateTime& d, bool& is_ym, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        bool has_ym = (info.year != 0 || info.month != 0);
+        bool has_ds = (info.day != 0 || info.hour != 0 || info.minute != 0 || info.second != 0 || info.us != 0);
+        if (has_ym && has_ds) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "cannot bind relative date with both year-month (%dy %dm) and day-second (%dd %dh %dm %ds %dus) "
+                "components to Oracle; Oracle supports INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND separately",
+                info.year, info.month, info.day, info.hour, info.minute, info.second, info.us);
+            return -1;
+        }
+        is_ym = has_ym;
+        return 0;
+    }
+
+    DLLLOCAL int intervalYearMonthConstruct(OCIInterval* oi, const DateTime& d, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        int64 total_m = (int64)info.year * 12LL + info.month;
+        int64 year = total_m / 12;
+        int64 month = total_m % 12;
+        if (year < INT32_MIN || year > INT32_MAX) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "relative date year component " QLLD " is out of range for Oracle INTERVAL YEAR TO MONTH", year);
+            return -1;
+        }
+        return checkerr(OCIIntervalSetYearMonth(*env, errhp, (sb4)year, (sb4)month, oi),
+            "QoreOracleConnection::intervalYearMonthConstruct()", xsink);
+    }
+
+    DLLLOCAL int intervalDaySecondConstruct(OCIInterval* oi, const DateTime& d, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        if (info.year != 0 || info.month != 0) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "cannot bind relative date with year (%d) or month (%d) components as INTERVAL DAY TO SECOND",
+                info.year, info.month);
+            return -1;
+        }
+        int64 total_s = (int64)info.day * 86400LL + (int64)info.hour * 3600LL + (int64)info.minute * 60LL
+            + info.second;
+        int64 us = info.us;
+        total_s += us / 1000000LL;
+        us %= 1000000LL;
+        if (total_s > 0 && us < 0) {
+            --total_s;
+            us += 1000000LL;
+        } else if (total_s < 0 && us > 0) {
+            ++total_s;
+            us -= 1000000LL;
+        }
+        int64 sec = total_s % 60;
+        int64 total_m = total_s / 60;
+        int64 min = total_m % 60;
+        int64 total_h = total_m / 60;
+        int64 hour = total_h % 24;
+        int64 day = total_h / 24;
+        if (day < INT32_MIN || day > INT32_MAX) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "relative date day component " QLLD " is out of range for Oracle INTERVAL DAY TO SECOND", day);
+            return -1;
+        }
+        return checkerr(OCIIntervalSetDaySecond(*env, errhp, (sb4)day, (sb4)hour, (sb4)min, (sb4)sec,
+            (sb4)(us * 1000LL), oi), "QoreOracleConnection::intervalDaySecondConstruct()", xsink);
+    }
+
+
     DLLLOCAL BinaryNode *getBinary(OCIRaw *rawp) {
         BinaryNode *b = new BinaryNode;
         b->append(OCIRawPtr(*env, rawp), OCIRawSize(*env, rawp));

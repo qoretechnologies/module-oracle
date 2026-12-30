@@ -159,6 +159,14 @@ int OraBindNode::setPlaceholder(QoreValue v, ExceptionSink* xsink) {
 }
 
 void OraBindNode::clearPlaceholder(ExceptionSink* xsink) {
+    if (array) {
+        del(xsink);
+        if (alt_output) {
+            alt_output = false;
+        }
+        dtype = 0;
+        return;
+    }
     if (dtype) {
         // free buffer data if any
         del(xsink);
@@ -617,6 +625,12 @@ public:
             }
 
             const DateTimeNode* d = n.get<const DateTimeNode>();
+            if (d->isRelative()) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found relative date/interval in list element %zu "
+                    "(starting from 0) expecting absolute date; all list elements must be of the same kind to "
+                    "effect an array bind", li.index());
+                return -1;
+            }
 
             assert(!ind_list[li.index()]);
 
@@ -632,6 +646,140 @@ public:
         bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC);
 
         //printd(5, "DynamicArrayBindDate::setupBind() this: %p size: %d\n", this, (int)l->size());
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)vec[iter];
+        *alenp = 0;
+    }
+
+    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
+        assert(false);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
+        assert(false);
+    }
+
+    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
+        assert(false);
+        return 0;
+    }
+
+    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
+        resetIntern();
+        return 0;
+    }
+};
+
+class DynamicArrayBindInterval : public AbstractDynamicArrayBindData {
+protected:
+    typedef std::vector<OCIInterval*> intvec_t;
+    intvec_t vec;
+    ub4 htype = 0;
+
+    DLLLOCAL void resetIntern() {
+        for (intvec_t::iterator i = vec.begin(), e = vec.end(); i != e; ++i) {
+            if (*i) {
+                OCIDescriptorFree(*i, htype);
+            }
+        }
+        vec.clear();
+    }
+
+public:
+    DLLLOCAL DynamicArrayBindInterval(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
+    }
+
+    DLLLOCAL virtual ~DynamicArrayBindInterval() {
+        resetIntern();
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        vec.resize(l->size(), nullptr);
+
+        QoreOracleConnection* conn = (QoreOracleConnection*)bn.stmt.getData();
+        // First pass: determine whether the list is INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND
+        // (ignoring zero intervals so leading PT0S does not lock out INTERVAL YEAR TO MONTH)
+        bool determined = false;
+        bool is_ym = false;
+        ConstListIterator pre_li(l);
+        while (pre_li.next()) {
+            QoreValue n = pre_li.getValue();
+            qore_type_t t = n.getType();
+            if (t == NT_NOTHING || t == NT_NULL) {
+                continue;
+            }
+            if (t != NT_DATE) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from "
+                    "0) expecting type \"date\"; all list elements must be of the same type to effect an array bind",
+                    n.getTypeName(), pre_li.index());
+                return -1;
+            }
+            const DateTimeNode* d = n.get<const DateTimeNode>();
+            if (!d->isRelative()) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found absolute date in list element %zu (starting from "
+                    "0) expecting relative date/interval; all list elements must be of the same kind to effect an "
+                    "array bind", pre_li.index());
+                return -1;
+            }
+            bool elem_ym = false;
+            if (QoreOracleConnection::classifyInterval(*d, elem_ym, xsink)) {
+                return -1;
+            }
+            qore_tm info;
+            d->getInfo(info);
+            bool is_zero = !info.year && !info.month && !info.day && !info.hour && !info.minute
+                && !info.second && !info.us;
+            if (is_zero) {
+                continue;
+            }
+            if (!determined) {
+                is_ym = elem_ym;
+                determined = true;
+            } else if (elem_ym != is_ym) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "cannot mix INTERVAL YEAR TO MONTH and INTERVAL DAY "
+                    "TO SECOND elements in list element %zu (starting from 0)", pre_li.index());
+                return -1;
+            }
+        }
+        htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+
+        ConstListIterator li(l);
+        while (li.next()) {
+            QoreValue n = li.getValue();
+            qore_type_t t = n.getType();
+
+            if (t == NT_NOTHING || t == NT_NULL) {
+                ind_list[li.index()] = -1;
+                assert(!vec[li.index()]);
+                continue;
+            }
+
+            const DateTimeNode* d = n.get<const DateTimeNode>();
+            assert(!ind_list[li.index()]);
+
+            if (conn->descriptorAlloc((dvoid**)&vec[li.index()], htype,
+                "DynamicArrayBindInterval::setupBindImpl() alloc interval descriptor", xsink)) {
+                return -1;
+            }
+
+            if (is_ym) {
+                if (conn->intervalYearMonthConstruct(vec[li.index()], *d, xsink)) {
+                    return -1;
+                }
+            } else {
+                if (conn->intervalDaySecondConstruct(vec[li.index()], *d, xsink)) {
+                    return -1;
+                }
+            }
+        }
+
+        ub2 sqlt = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+        bn.dtype = sqlt;
+        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC);
         return 0;
     }
 
@@ -1194,6 +1342,59 @@ public:
     }
 };
 
+class DynamicSingleValueInterval : public AbstractDynamicSingleValue {
+protected:
+    const DateTimeNode* d;
+    OCIInterval* oi = nullptr;
+    ub4 htype = 0;
+
+public:
+    DLLLOCAL DynamicSingleValueInterval(const DateTimeNode* n_d) : d(n_d) {
+    }
+
+    DLLLOCAL virtual ~DynamicSingleValueInterval() {
+        if (oi) {
+            OCIDescriptorFree(oi, htype);
+        }
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        ind_list[0] = 0;
+
+        QoreOracleConnection* conn = (QoreOracleConnection*)bn.stmt.getData();
+        bool is_ym = false;
+        if (QoreOracleConnection::classifyInterval(*d, is_ym, xsink)) {
+            return -1;
+        }
+        htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+        ub2 sqlt = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+
+        if (conn->descriptorAlloc((dvoid**)&oi, htype,
+            "DynamicSingleValueInterval::setupBindImpl() alloc interval descriptor", xsink)) {
+            return -1;
+        }
+
+        if (is_ym) {
+            if (conn->intervalYearMonthConstruct(oi, *d, xsink)) {
+                return -1;
+            }
+        } else {
+            if (conn->intervalDaySecondConstruct(oi, *d, xsink)) {
+                return -1;
+            }
+        }
+
+        bn.dtype = sqlt;
+        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)oi;
+        *alenp = 0;
+    }
+};
+
 class DynamicSingleValueBinary : public AbstractDynamicSingleValue {
 protected:
     const BinaryNode* b;
@@ -1303,7 +1504,11 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
 
             case NT_DATE: {
                 const DateTimeNode* d = v.get<const DateTimeNode>();
-                buf.arraybind = new DynamicSingleValueDate(d);
+                if (d->isRelative()) {
+                    buf.arraybind = new DynamicSingleValueInterval(d);
+                } else {
+                    buf.arraybind = new DynamicSingleValueDate(d);
+                }
                 break;
             }
 
@@ -1402,7 +1607,11 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
                 }
 
                 case NT_DATE: {
-                    buf.arraybind = new DynamicArrayBindDate(l);
+                    if (n.get<const DateTimeNode>()->isRelative()) {
+                        buf.arraybind = new DynamicArrayBindInterval(l);
+                    } else {
+                        buf.arraybind = new DynamicArrayBindDate(l);
+                    }
                     break;
                 }
 
@@ -1540,6 +1749,31 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
 
     if (ntype == NT_DATE) {
         const DateTimeNode* d = v.get<const DateTimeNode>();
+
+        if (d->isRelative()) {
+            bool is_ym = false;
+            if (QoreOracleConnection::classifyInterval(*d, is_ym, xsink)) {
+                return;
+            }
+            ub4 htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+            dtype = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+            buf.oi = nullptr;
+            if (conn->descriptorAlloc((dvoid**)&buf.oi, htype, "OraBindNode::bindValue() alloc interval descriptor",
+                xsink)) {
+                return;
+            }
+            if (is_ym) {
+                if (conn->intervalYearMonthConstruct(buf.oi, *d, xsink)) {
+                    return;
+                }
+            } else {
+                if (conn->intervalDaySecondConstruct(buf.oi, *d, xsink)) {
+                    return;
+                }
+            }
+            stmt.bindByPos(bndp, pos, &buf.oi, sizeof(buf.oi), dtype, xsink, pIndicator);
+            return;
+        }
 
         if (setupDateDescriptor(xsink))
             return;
@@ -2020,18 +2254,21 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
 }
 
 void OraBindNode::resetValue(ExceptionSink* xsink) {
+    if (array) {
+        data.resetBind();
+        delete buf.arraybind;
+        buf.arraybind = nullptr;
+        array = false;
+        dtype = 0;
+        return;
+    }
+
     if (!dtype) {
         assert(data.tmp_type == OBT_NONE);
         return;
     }
 
     data.resetBind();
-
-    if (array) {
-        delete buf.arraybind;
-        array = false;
-        return;
-    }
 
     if (strlob) {
         if (lob_allocated) {
@@ -2056,6 +2293,16 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
             //  QORE_DTYPE_TIMESTAMP, buf.odt);
             OCIDescriptorFree(buf.odt, QORE_DTYPE_TIMESTAMP);
             buf.odt = nullptr;
+        }
+    } else if (dtype == SQLT_INTERVAL_DS) {
+        if (buf.oi) {
+            OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_DS);
+            buf.oi = nullptr;
+        }
+    } else if (dtype == SQLT_INTERVAL_YM) {
+        if (buf.oi) {
+            OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_YM);
+            buf.oi = nullptr;
         }
     }
 
