@@ -1433,6 +1433,8 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
     while (true) {
         // check for interrupt periodically during chunked LOB write
         if (offset && qore_check_cancel(xsink)) {
+            OCIBreak(svchp, errhp);
+            OCIReset(svchp, errhp);
             return -1;
         }
         ub1 piece;
@@ -1460,6 +1462,10 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
             }
         }
         if (cancelled) {
+            if (offset) {
+                OCIBreak(svchp, errhp);
+                OCIReset(svchp, errhp);
+            }
             return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);
@@ -1507,6 +1513,8 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
     while (true) {
         // check for interrupt periodically during chunked LOB write
         if (offset && qore_check_cancel(xsink)) {
+            OCIBreak(svchp, errhp);
+            OCIReset(svchp, errhp);
             return -1;
         }
         ub1 piece;
@@ -1534,6 +1542,10 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
             }
         }
         if (cancelled) {
+            if (offset) {
+                OCIBreak(svchp, errhp);
+                OCIReset(svchp, errhp);
+            }
             return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);
