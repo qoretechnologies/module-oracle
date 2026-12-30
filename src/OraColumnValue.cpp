@@ -249,15 +249,17 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
 
         case SQLT_VNU:
         case SQLT_NUM: {
+            QoreString nstr(stmt.getEncoding());
+            QoreOracleConnection::ociNumberToString((const OCINumber*)buf.ptr, nstr);
             int nopt = stmt.getData()->getNumberOption();
             switch (nopt) {
                 case OPT_NUM_OPTIMAL:
-                    return stmt.getData()->getNumberOptimal((const char*)buf.ptr);
+                    return stmt.getData()->getNumberOptimal(nstr.c_str());
                 case OPT_NUM_STRING:
-                    return doReturnString(destructive);
+                    return new QoreStringNode(nstr.c_str(), nstr.size(), stmt.getEncoding());
             }
             assert(nopt == OPT_NUM_NUMERIC);
-            return new QoreNumberNode((const char*)buf.ptr);
+            return new QoreNumberNode(nstr.c_str());
         }
     }
 

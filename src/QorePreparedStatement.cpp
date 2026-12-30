@@ -1395,6 +1395,140 @@ public:
     }
 };
 
+class DynamicSingleValueNumber : public AbstractDynamicSingleValue {
+protected:
+    const QoreNumberNode* num_node;
+    OCINumber oci_num;
+
+public:
+    DLLLOCAL DynamicSingleValueNumber(const QoreNumberNode* n) : num_node(n) {
+        memset(&oci_num, 0, sizeof(oci_num));
+    }
+
+    DLLLOCAL virtual ~DynamicSingleValueNumber() {
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        ind_list[0] = 0;
+        QoreString tstr;
+        num_node->getStringRepresentation(tstr);
+        if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), oci_num, xsink)) {
+            return -1;
+        }
+        bn.dtype = SQLT_VNU;
+        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)&oci_num;
+        *alenp = sizeof(OCINumber);
+    }
+};
+
+class DynamicArrayBindNumber : public AbstractDynamicArrayBindData {
+protected:
+    std::vector<OCINumber> vec;
+    std::vector<ub4> len_list;
+
+public:
+    DLLLOCAL DynamicArrayBindNumber(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
+    }
+
+    DLLLOCAL virtual ~DynamicArrayBindNumber() {
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        vec.assign(l->size(), OCINumber{});
+
+        ConstListIterator li(l);
+        while (li.next()) {
+            QoreValue n = li.getValue();
+            qore_type_t t = n.getType();
+            if (t == NT_NOTHING || t == NT_NULL) {
+                ind_list[li.index()] = -1;
+                continue;
+            }
+            if (t == NT_INT) {
+                QoreString tstr;
+                tstr.sprintf(QLLD, n.getAsBigInt());
+                if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), vec[li.index()], xsink)) {
+                    return -1;
+                }
+            } else if (t == NT_NUMBER) {
+                QoreString tstr;
+                n.get<const QoreNumberNode>()->getStringRepresentation(tstr);
+                if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), vec[li.index()], xsink)) {
+                    return -1;
+                }
+            } else {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from 0) "
+                    "expecting numeric type; all list elements must be compatible to effect an array bind",
+                    n.getTypeName(), li.index());
+                return -1;
+            }
+        }
+
+        bn.dtype = SQLT_VNU;
+        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)&vec[iter];
+        *alenp = sizeof(OCINumber);
+    }
+
+    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
+        size_t array_size = bn.stmt.getArraySize();
+        vec.assign(array_size, OCINumber{});
+        len_list.assign(array_size, sizeof(OCINumber));
+        bn.dtype = SQLT_VNU;
+        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
+        *bufpp = (void*)&vec[iter];
+        *alenp = &len_list[iter];
+    }
+
+    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
+        ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
+        QoreOracleConnection* conn = bn.stmt.getData();
+        int nopt = conn->getNumberOption();
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (ind_list[i] == -1) {
+                rv->push(null(), xsink);
+                continue;
+            }
+            QoreString nstr(bn.stmt.getEncoding());
+            QoreOracleConnection::ociNumberToString(&vec[i], nstr);
+            QoreValue v;
+            switch (nopt) {
+                case OPT_NUM_OPTIMAL:
+                    v = conn->getNumberOptimal(nstr.c_str());
+                    break;
+                case OPT_NUM_STRING:
+                    v = new QoreStringNode(nstr.c_str(), nstr.size(), bn.stmt.getEncoding());
+                    break;
+                default:
+                    assert(nopt == OPT_NUM_NUMERIC);
+                    v = new QoreNumberNode(nstr.c_str());
+                    break;
+            }
+            rv->push(v, xsink);
+        }
+        return rv.release();
+    }
+
+    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
+        vec.clear();
+        len_list.clear();
+        return 0;
+    }
+};
+
 class DynamicSingleValueBinary : public AbstractDynamicSingleValue {
 protected:
     const BinaryNode* b;
@@ -1496,9 +1630,7 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
 
             case NT_NUMBER: {
                 const QoreNumberNode* n = v.get<const QoreNumberNode>();
-                QoreStringNode* tstr = new QoreStringNode(stmt.getEncoding());
-                n->getStringRepresentation(*tstr);
-                buf.arraybind = new DynamicSingleValueString(tstr, true);
+                buf.arraybind = new DynamicSingleValueNumber(n);
                 break;
             }
 
@@ -1592,12 +1724,12 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
                 }
 
                 case NT_INT: {
-                    buf.arraybind = new DynamicArrayBindString(l, NT_NUMBER, "number");
+                    buf.arraybind = new DynamicArrayBindNumber(l);
                     break;
                 }
 
                 case NT_NUMBER: {
-                    buf.arraybind = new DynamicArrayBindString(l, NT_NUMBER, "number");
+                    buf.arraybind = new DynamicArrayBindNumber(l);
                     break;
                 }
 
@@ -1861,15 +1993,20 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
 
     if (ntype == NT_NUMBER) {
         const QoreNumberNode* n = v.get<const QoreNumberNode>();
-        // bind as a string value
-        dtype = SQLT_STR;
+        QoreString tstr;
+        n->getStringRepresentation(tstr);
 
-        QoreString* tstr = new QoreString(stmt.getEncoding());
-        n->getStringRepresentation(*tstr);
-        data.save(tstr);
+        buf.ptr = malloc(sizeof(OCINumber));
+        if (!buf.ptr) {
+            xsink->outOfMemory();
+            return;
+        }
+        dtype = SQLT_VNU;
+        if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), *(OCINumber*)buf.ptr, xsink)) {
+            return;
+        }
 
-        //printd(5, "binding number '%s'\n", buf.ptr);
-        stmt.bindByPos(bndp, pos, (char* )tstr->c_str(), tstr->strlen() + 1, SQLT_STR, xsink, pIndicator);
+        stmt.bindByPos(bndp, pos, buf.ptr, sizeof(OCINumber), SQLT_VNU, xsink, pIndicator);
         return;
     }
 
@@ -1958,9 +2095,9 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (data.isType("string"))
             buf.arraybind = new DynamicArrayBindString(0);
         else if (data.isType("integer"))
-            buf.arraybind = new DynamicArrayBindString(0, NT_NUMBER, "number");
+            buf.arraybind = new DynamicArrayBindNumber(0);
         else if (data.isType("number"))
-            buf.arraybind = new DynamicArrayBindString(0, NT_NUMBER, "number");
+            buf.arraybind = new DynamicArrayBindNumber(0);
         // not yet implemented
         /*
         else if (data.isType("date"))
@@ -2128,28 +2265,25 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         stmt.bindByPos(bndp, pos, &buf.f8, sizeof(double), SQLT_FLT, xsink, &ind);
 #endif
     } else if (data.isType("number")) {
-        dtype = SQLT_NUM;
-        buf.ptr = 0;
+        buf.ptr = malloc(sizeof(OCINumber));
+        if (!buf.ptr) {
+            xsink->outOfMemory();
+            return;
+        }
+        dtype = SQLT_VNU;
+        memset(buf.ptr, 0, sizeof(OCINumber));
 
-        size_t size;
         if (value) {
             QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
-            if (*xsink)
+            if (*xsink) {
                 return;
-
-            size = str->strlen();
-            if (size < 100)
-                size = 100;
-            buf.ptr = malloc(sizeof(char) * (size + 1));
-            strcpy((char*)buf.ptr, str->c_str());
-        } else {
-            size = 100;
-            buf.ptr = malloc(sizeof(char) * (size + 1));
-            ((char*)buf.ptr)[0] = '\0';
+            }
+            if (QoreOracleConnection::stringToOciNumber(str->c_str(), *(OCINumber*)buf.ptr, xsink)) {
+                return;
+            }
         }
 
-        // we actually bind as a string
-        stmt.bindByPos(bndp, pos, buf.ptr, size, SQLT_STR, xsink, &ind);
+        stmt.bindByPos(bndp, pos, buf.ptr, sizeof(OCINumber), SQLT_VNU, xsink, &ind);
     } else if (data.isType("hash")) {
         dtype = SQLT_RSET;
 
@@ -2303,6 +2437,11 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
         if (buf.oi) {
             OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_YM);
             buf.oi = nullptr;
+        }
+    } else if (dtype == SQLT_VNU) {
+        if (buf.ptr) {
+            free(buf.ptr);
+            buf.ptr = nullptr;
         }
     }
 

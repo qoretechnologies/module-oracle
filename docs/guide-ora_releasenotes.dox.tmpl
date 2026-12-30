@@ -8,6 +8,12 @@
     - supported binding relative date values (single values, lists with \c NULL, and scalar values in list binds)
       as Oracle \c INTERVAL \c DAY \c TO \c SECOND and \c INTERVAL \c YEAR \c TO \c MONTH values
       (<a href="https://github.com/qoretechnologies/qore/issues/402">qore#402</a>)
+    - read and bound Oracle \c NUMBER values (including columnar reads, placeholders, array binds, objects, and
+      collections) in Oracle's binary \c OCINumber (\c SQLT_VNU) format instead of locale-dependent text, keeping
+      all significant digits independently of the session's \c NLS_NUMERIC_CHARACTERS setting; \c string-numbers
+      mode now returns canonical C-locale decimal strings (with leading zero before \c '.' and lowercase \c 'e'
+      for scientific exponents)
+      (<a href="https://github.com/qoretechnologies/qore/issues/376">qore#376</a>)
     - if the connection is lost in a call that can commit, the exceptions have the key \c commit_outcome_unknown in
       their \c arg hash, as the server may have committed; a \c COMMIT executed as an SQL statement is no longer
       executed again on a new session, and the \c Datasource is closed and is opened again on its next use (see

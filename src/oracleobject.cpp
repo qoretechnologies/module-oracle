@@ -715,25 +715,21 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                     break;
                 }
 
-                char buf[ORA_NUM_BUFSIZE + 1];
-                ub4 bs = ORA_NUM_BUFSIZE;
-                if (conn->checkerr(OCINumberToText(conn->errhp, num, (const OraText*)ORA_NUM_FORMAT, ORA_NUM_FORMAT_SIZE, 0, 0, &bs, (OraText*)buf),
-                                "objToQore() converting NUMERIC value to text", xsink))
-                    return nullptr;
-                buf[bs] = 0;
+                QoreString nstr(conn->ds.getQoreEncoding());
+                QoreOracleConnection::ociNumberToString(num, nstr);
 
                 // convert oracle numeric value to Qore value according to connection options
                 QoreValue nv;
                 int nopt = conn->getNumberOption();
                 switch (nopt) {
                     case OPT_NUM_OPTIMAL:
-                        nv = conn->getNumberOptimal(buf);
+                        nv = conn->getNumberOptimal(nstr.c_str());
                         break;
                     case OPT_NUM_STRING:
-                        nv = new QoreStringNode(buf, conn->ds.getQoreEncoding());
+                        nv = new QoreStringNode(nstr.c_str(), nstr.size(), conn->ds.getQoreEncoding());
                         break;
                     case OPT_NUM_NUMERIC:
-                        nv = new QoreNumberNode(buf);
+                        nv = new QoreNumberNode(nstr.c_str());
                         break;
                     default:
                         assert(false);

@@ -360,9 +360,10 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
 #endif
 
          case SQLT_NUM:
-            w->maxsize = ORACLE_NUMBER_STR_LEN;
-            w->buf.ptr = malloc(sizeof(char) * (w->maxsize + 1));
-            stmt.defineByPos(w->defp, i + 1, w->buf.ptr, w->maxsize + 1, SQLT_STR, &w->ind, xsink);
+            w->maxsize = sizeof(OCINumber);
+            w->buf.ptr = malloc(sizeof(OCINumber));
+            memset(w->buf.ptr, 0, sizeof(OCINumber));
+            stmt.defineByPos(w->defp, i + 1, w->buf.ptr, sizeof(OCINumber), SQLT_VNU, &w->ind, xsink);
             break;
 
          default: // treated as a string

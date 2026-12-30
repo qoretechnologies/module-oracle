@@ -635,6 +635,284 @@ public:
             (sb4)(us * 1000LL), oi), "QoreOracleConnection::intervalDaySecondConstruct()", xsink);
     }
 
+    //! Decodes an Oracle binary OCINumber (SQLT_VNU) to a canonical C-locale decimal string independent of NLS_NUMERIC_CHARACTERS
+    DLLLOCAL static void ociNumberToString(const OCINumber* num, QoreString& out) {
+        assert(num);
+        const ub1* p = num->OCINumberPart;
+        int len = (int)p[0];
+        if (len <= 0 || (len == 1 && p[1] == 0x80)) {
+            out.concat('0');
+            return;
+        }
+        if (len == 2 && p[1] == 0xff && p[2] == 0x65) {
+            out.concat("inf");
+            return;
+        }
+        if (len == 1 && p[1] == 0x00) {
+            out.concat("-inf");
+            return;
+        }
+        if (len > OCI_NUMBER_SIZE - 1) {
+            len = OCI_NUMBER_SIZE - 1;
+        }
+
+        bool neg = (p[1] & 0x80) == 0;
+        int exp100 = neg ? (((int)((~p[1]) & 0x7f)) - 65) : (((int)(p[1] & 0x7f)) - 65);
+        int end = len;
+        if (neg && end >= 2 && p[end] == 102) {
+            --end;
+        }
+        int m = end - 1;
+        if (m <= 0) {
+            out.concat('0');
+            return;
+        }
+
+        char buf[44];
+        int pos = 0;
+        int dec_exp = 0;
+        for (int k = 0; k < m && k < 20; ++k) {
+            int dk = neg ? (101 - (int)p[2 + k]) : ((int)p[2 + k] - 1);
+            if (dk < 0) {
+                dk = 0;
+            } else if (dk > 99) {
+                dk = 99;
+            }
+            if (k == 0) {
+                if (dk >= 10) {
+                    buf[pos++] = (char)('0' + (dk / 10));
+                    buf[pos++] = (char)('0' + (dk % 10));
+                    dec_exp = exp100 * 2 + 1;
+                } else {
+                    buf[pos++] = (char)('0' + dk);
+                    dec_exp = exp100 * 2;
+                }
+            } else {
+                buf[pos++] = (char)('0' + (dk / 10));
+                buf[pos++] = (char)('0' + (dk % 10));
+            }
+        }
+        while (pos > 1 && buf[pos - 1] == '0') {
+            --pos;
+        }
+        if (pos == 1 && buf[0] == '0') {
+            out.concat('0');
+            return;
+        }
+
+        if (neg) {
+            out.concat('-');
+        }
+        if (dec_exp >= -6 && dec_exp < 40) {
+            if (dec_exp >= 0) {
+                int int_digits = dec_exp + 1;
+                if (pos <= int_digits) {
+                    out.concat(buf, pos);
+                    for (int i = pos; i < int_digits; ++i) {
+                        out.concat('0');
+                    }
+                } else {
+                    out.concat(buf, int_digits);
+                    out.concat('.');
+                    out.concat(buf + int_digits, pos - int_digits);
+                }
+            } else {
+                out.concat("0.");
+                for (int i = 0; i < -dec_exp - 1; ++i) {
+                    out.concat('0');
+                }
+                out.concat(buf, pos);
+            }
+        } else {
+            out.concat(buf[0]);
+            if (pos > 1) {
+                out.concat('.');
+                out.concat(buf + 1, pos - 1);
+            }
+            out.sprintf("e%+d", dec_exp);
+        }
+    }
+
+    //! Encodes a canonical C-locale decimal/scientific string into an Oracle binary OCINumber (SQLT_VNU)
+    DLLLOCAL static int stringToOciNumber(const char* str, OCINumber& out, ExceptionSink* xsink) {
+        memset(&out, 0, sizeof(out));
+        if (!str) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR", "cannot bind empty numeric string as Oracle NUMBER");
+            return -1;
+        }
+        const char* p = str;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        bool neg = false;
+        if (*p == '-') {
+            neg = true;
+            ++p;
+        } else if (*p == '+') {
+            ++p;
+        }
+
+        std::string digits;
+        bool seen_digit = false;
+        bool seen_dot = false;
+        int dec_exp = 0;
+        bool seen_nonzero = false;
+
+        while (*p) {
+            if (*p >= '0' && *p <= '9') {
+                seen_digit = true;
+                if (*p != '0' || seen_nonzero) {
+                    if (!seen_nonzero) {
+                        seen_nonzero = true;
+                        if (!seen_dot) {
+                            dec_exp = 0;
+                        }
+                    } else if (!seen_dot) {
+                        ++dec_exp;
+                    }
+                    digits.push_back(*p);
+                } else if (seen_dot) {
+                    --dec_exp;
+                }
+                ++p;
+            } else if (*p == '.' && !seen_dot) {
+                seen_dot = true;
+                if (!seen_nonzero) {
+                    dec_exp = -1;
+                }
+                ++p;
+            } else {
+                break;
+            }
+        }
+
+        if (!seen_digit) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "invalid numeric value '%s' for Oracle NUMBER bind", str);
+            return -1;
+        }
+
+        if (*p == 'e' || *p == 'E') {
+            ++p;
+            bool exp_neg = false;
+            if (*p == '-') {
+                exp_neg = true;
+                ++p;
+            } else if (*p == '+') {
+                ++p;
+            }
+            if (!(*p >= '0' && *p <= '9')) {
+                xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                    "invalid exponent in numeric value '%s' for Oracle NUMBER bind", str);
+                return -1;
+            }
+            int64 exp_val = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (exp_val < 1000000) {
+                    exp_val = exp_val * 10 + (*p - '0');
+                }
+                ++p;
+            }
+            dec_exp += (int)(exp_neg ? -exp_val : exp_val);
+        }
+
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        if (*p) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "trailing characters in numeric value '%s' for Oracle NUMBER bind", str);
+            return -1;
+        }
+
+        // Strip trailing zeros
+        while (!digits.empty() && digits.back() == '0') {
+            digits.pop_back();
+        }
+        if (digits.empty()) {
+            out.OCINumberPart[0] = 1;
+            out.OCINumberPart[1] = 0x80;
+            return 0;
+        }
+
+        // Align to base-100
+        int exp100 = (dec_exp >= 0) ? (dec_exp / 2) : ((dec_exp - 1) / 2);
+        if (dec_exp == exp100 * 2) {
+            digits.insert(digits.begin(), '0');
+        }
+
+        // Round half away from zero if more than 40 base-100-aligned decimal digits (20 bytes)
+        if (digits.size() > 40) {
+            bool round_up = (digits[40] >= '5');
+            digits.resize(40);
+            if (round_up) {
+                int carry = 1;
+                for (int i = 39; i >= 0 && carry; --i) {
+                    int v = (digits[i] - '0') + carry;
+                    if (v >= 10) {
+                        digits[i] = '0';
+                        carry = 1;
+                    } else {
+                        digits[i] = (char)('0' + v);
+                        carry = 0;
+                    }
+                }
+                if (carry) {
+                    digits.insert(0, "01");
+                    digits.resize(40);
+                    ++exp100;
+                }
+            }
+        }
+
+        if (exp100 < -65) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "numeric value '%s' underflows Oracle NUMBER range", str);
+            return -1;
+        }
+        if (exp100 > 62) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "numeric value '%s' is out of Oracle NUMBER range", str);
+            return -1;
+        }
+
+        if (digits.size() & 1) {
+            digits.push_back('0');
+        }
+        int m = (int)(digits.size() / 2);
+        int d[20];
+        for (int k = 0; k < m; ++k) {
+            d[k] = (digits[k * 2] - '0') * 10 + (digits[k * 2 + 1] - '0');
+        }
+        while (m > 1 && d[m - 1] == 0) {
+            --m;
+        }
+        if (m == 1 && d[0] == 0) {
+            out.OCINumberPart[0] = 1;
+            out.OCINumberPart[1] = 0x80;
+            return 0;
+        }
+
+        if (!neg) {
+            out.OCINumberPart[0] = (ub1)(1 + m);
+            out.OCINumberPart[1] = (ub1)(0x80 | (exp100 + 65));
+            for (int k = 0; k < m; ++k) {
+                out.OCINumberPart[2 + k] = (ub1)(d[k] + 1);
+            }
+        } else {
+            out.OCINumberPart[1] = (ub1)(~(0x80 | (exp100 + 65)) & 0xff);
+            for (int k = 0; k < m; ++k) {
+                out.OCINumberPart[2 + k] = (ub1)(101 - d[k]);
+            }
+            if (m < 20) {
+                out.OCINumberPart[2 + m] = 102;
+                out.OCINumberPart[0] = (ub1)(2 + m);
+            } else {
+                out.OCINumberPart[0] = (ub1)(1 + m);
+            }
+        }
+        return 0;
+    }
 
     DLLLOCAL BinaryNode *getBinary(OCIRaw *rawp) {
         BinaryNode *b = new BinaryNode;
@@ -762,17 +1040,27 @@ public:
     }
 
     DLLLOCAL QoreValue getNumberOptimal(const char* str) const {
-        // see if the value can fit in an int
-        size_t len = strlen(str);
-        bool sign = str[0] == '-';
-        if (sign)
-            --len;
-        if (!strchr(str, '.')
+        // see if the value is a plain base-10 integer that fits in int64
+        const char* p = str;
+        bool sign = (*p == '-');
+        if (sign) {
+            ++p;
+        }
+        size_t len = 0;
+        bool all_digits = (*p != '\0');
+        for (; p[len] != '\0'; ++len) {
+            if (p[len] < '0' || p[len] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits
             && (len < 19
                 || (len == 19 &&
                     ((!sign && strcmp(str, "9223372036854775807") <= 0)
-                    ||(sign && strcmp(str, "-9223372036854775808") <= 0)))))
+                    || (sign && strcmp(str, "-9223372036854775808") <= 0))))) {
             return strtoll(str, 0, 10);
+        }
 
         return new QoreNumberNode(str);
     }

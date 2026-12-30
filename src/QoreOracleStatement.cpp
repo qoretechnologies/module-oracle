@@ -358,8 +358,10 @@ public:
                 return 0;
 
             case OracleColumnarKind::Decimal128: {
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
                 QoreBufferDecimal128 value;
-                if (oracle_columnar_parse_decimal128((const char*)column->buf.ptr, column->precision,
+                if (oracle_columnar_parse_decimal128(nstr.c_str(), column->precision,
                         column->scale, name.c_str(), value, xsink)) {
                     return -1;
                 }
@@ -369,8 +371,10 @@ public:
             }
 
             case OracleColumnarKind::NumberOptimal: {
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
                 int64 value;
-                if (oracle_columnar_parse_int64((const char*)column->buf.ptr, value)) {
+                if (oracle_columnar_parse_int64(nstr.c_str(), value)) {
                     storage->int_values.push_back(value);
                     appendValid();
                     return 0;
