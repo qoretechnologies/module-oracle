@@ -97,6 +97,11 @@ DLLLOCAL QoreValue aq_dbg_notify_at_exit(const QoreListNode* args, RuntimeConfig
 //! Qore::Oracle::dbg_set_failover_enabled(bool enabled): connections count as having Transparent Application Failover,
 //! as if the database service had turned it on; DEBUG builds only
 DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+//! Qore::Oracle::dbg_set_changed_targets(int change): the destinations of a connection have changed after they were
+//! checked: 1: the last one is gone, 2: the first has another port, 0: no change; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_set_changed_targets(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+#endif
 //! Qore::Oracle::dbg_oci_check_status(int status, *string who): handles an OCI status as checkerr() does for the
 //! statuses that need no connection (QoreOracleConnection::checkStatus()), and returns its result; DEBUG builds only
 DLLLOCAL QoreValue ora_dbg_oci_check_status(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
@@ -645,6 +650,10 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
       bigIntTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "queues");
    OraNS.addBuiltinVariant("dbg_set_failover_enabled", ora_dbg_set_failover_enabled, QCF_NO_FLAGS, QDOM_DATABASE,
       nothingTypeInfo, 1, boolTypeInfo, QORE_PARAM_NO_ARG, "enabled");
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+   OraNS.addBuiltinVariant("dbg_set_changed_targets", ora_dbg_set_changed_targets, QCF_NO_FLAGS, QDOM_DATABASE,
+      nothingTypeInfo, 1, bigIntTypeInfo, QORE_PARAM_NO_ARG, "change");
+#endif
    OraNS.addBuiltinVariant("dbg_oci_check_status", ora_dbg_oci_check_status, QCF_NO_FLAGS, QDOM_DATABASE,
       bigIntTypeInfo, 2, bigIntTypeInfo, QORE_PARAM_NO_ARG, "status", stringOrNothingTypeInfo, QORE_PARAM_NO_ARG,
       "who");

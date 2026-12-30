@@ -56,6 +56,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -233,37 +234,32 @@ static inline bool render_checked(const Param& root, std::string& out, std::stri
     return true;
 }
 
-//! returns true if the character can be a part of the name of a parameter
+//! returns true if the character can be a part of the name of a parameter, which is in upper case
 static inline bool is_name_char(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
-        || c == '-';
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
 //! returns true if the character can have a meaning of its own in the value of a parameter
 static inline bool is_reserved_char(char c) {
     unsigned char u = static_cast<unsigned char>(c);
-    return u < 0x20 || u == 0x7f || c == '(' || c == ')' || c == '=' || c == '"' || c == '\'' || c == '\\' || c == '#';
+    return u < 0x20 || u == 0x7f || c == '(' || c == ')' || c == '[' || c == ']' || c == '=' || c == '"' || c == '\''
+        || c == '\\' || c == '#';
 }
 
 //! returns false with err set if a name or a value has a character with which the client could read the descriptor in
 //! another way than it was checked
-/** A value can be in double quotes as a whole.  The errors do not show the value, as it is one of the connection's.
+/** The errors do not show the value, as it is one of the connection's.
 */
 static inline bool check_characters(const Param& p, std::string& err) {
     for (char c : p.name) {
         if (!is_name_char(c)) {
-            err = "the name of a parameter has a character other than a letter, a digit, '_', '.' or '-'";
+            err = "the name of a parameter has a character other than a letter, a digit or '_'";
             return false;
         }
     }
-    size_t b = 0, e = p.value.size();
-    if (e > 1 && p.value.front() == '"' && p.value.back() == '"') {
-        ++b;
-        --e;
-    }
-    for (size_t i = b; i < e; ++i) {
-        if (is_reserved_char(p.value[i])) {
-            err = "a value has a parenthesis, '=', a quote, a backslash, '#' or a control character";
+    for (char c : p.value) {
+        if (is_reserved_char(c)) {
+            err = "a value has a parenthesis, a bracket, '=', a quote, a backslash, '#' or a control character";
             return false;
         }
     }
@@ -327,8 +323,8 @@ static inline bool collect_address_targets(const Param& p, std::vector<Target>& 
             return false;
         }
         if (protocol != "TCP") {
-            err = "only TCP connections can be checked against the sandbox (the address has protocol '"
-                + (proto ? proto->value : std::string("<none>")) + "')";
+            err = "only TCP connections can be checked against the sandbox (an ADDRESS of the connect descriptor has "
+                "another PROTOCOL, or none)";
             return false;
         }
         const Param* host = find_child(p, "HOST");
@@ -338,14 +334,11 @@ static inline bool collect_address_targets(const Param& p, std::vector<Target>& 
         }
         Target t;
         t.host = host->value;
-        if (t.host.size() > 1 && t.host.front() == '"' && t.host.back() == '"') {
-            t.host = t.host.substr(1, t.host.size() - 2);
-        }
         if (const Param* port = find_child(p, "PORT")) {
             char* end;
             long n = strtol(port->value.c_str(), &end, 10);
             if (port->value.empty() || *end || n <= 0 || n > 65535) {
-                err = "invalid PORT '" + port->value + "' in the connect descriptor";
+                err = "the PORT of an ADDRESS of the connect descriptor is not a number from 1 to 65535";
                 return false;
             }
             t.port = (int)n;
@@ -801,6 +794,17 @@ static inline bool get_descriptor(const char* hostname, int port, const char* db
 }
 
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+#ifdef DEBUG
+//! set by a test: how the destinations differ from the checked ones; see dbg_set_changed_targets()
+inline std::atomic<int> dbg_changed_targets{0};
+#endif
+
+//! raises the exception of a connection that is refused; only trusted code gets the reason (qore#10174)
+static inline void raise_denied(ExceptionSink* xsink, const char* desc) {
+    qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED", "the oracle connection is denied by the sandbox",
+        desc);
+}
+
 //! returns the destinations of a connection of the datasource (QDBI_METHOD_GET_CONNECT_TARGETS)
 static inline QoreListNode* get_connect_targets(Datasource* ds, ExceptionSink* xsink) {
     Param root;
@@ -808,14 +812,13 @@ static inline QoreListNode* get_connect_targets(Datasource* ds, ExceptionSink* x
     std::string err;
     if (!get_descriptor(ds->getHostName(), ds->getPort(), ds->getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        QoreStringMaker full_desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
             err.c_str());
-        qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
-            "the oracle connection is denied by the sandbox", full_desc.c_str());
+        raise_denied(xsink, desc.c_str());
         return nullptr;
     }
     if (targets.empty()) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connect descriptor has no ADDRESS");
+        raise_denied(xsink, "the Oracle connect descriptor has no ADDRESS");
         return nullptr;
     }
     ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
@@ -838,16 +841,23 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     std::string err;
     if (!get_descriptor(ds.getHostName(), ds.getPort(), ds.getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        QoreStringMaker full_desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
             err.c_str());
-        qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
-            "the oracle connection is denied by the sandbox", full_desc.c_str());
+        raise_denied(xsink, desc.c_str());
         return -1;
     }
+#ifdef DEBUG
+    // see dbg_set_changed_targets()
+    if (dbg_changed_targets == 1) {
+        targets.pop_back();
+    } else if (dbg_changed_targets == 2) {
+        ++targets[0].port;
+    }
+#endif
     // the destinations are determined again (a configuration file could have changed) and must be the checked ones
     if (targets.size() != checked->size()) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection changed after "
-            "they were checked against the sandbox");
+        raise_denied(xsink, "the destinations of the Oracle connection changed after they were checked against "
+            "the sandbox");
         return -1;
     }
     std::vector<std::vector<std::string>> addresses;
@@ -858,8 +868,8 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         QoreValue addrs = h ? h->getKeyValue("addresses") : QoreValue();
         if (host != targets[i].host
                 || h->getKeyValue("port").getAsBigInt() != targets[i].port || addrs.getType() != NT_LIST) {
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection changed after "
-                "they were checked against the sandbox");
+            raise_denied(xsink, "the destinations of the Oracle connection changed after they were checked against "
+                "the sandbox");
             return -1;
         }
         std::vector<std::string> list;
@@ -873,10 +883,9 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         if (list.empty()) {
             // the message does not name the destination: its host is one of the connection's values, which
             // exceptions do not show (qore#7031)
-            QoreStringMaker full_desc("no checked address for destination %d of the Oracle connection (port %d)",
+            QoreStringMaker desc("no checked address for destination %d of the Oracle connection (port %d)",
                 (int)i + 1, targets[i].port);
-            qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
-                "the oracle connection is denied by the sandbox", full_desc.c_str());
+            raise_denied(xsink, desc.c_str());
             return -1;
         }
         addresses.push_back(std::move(list));
@@ -884,10 +893,9 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     size_t i = 0;
     pin_addresses(root, addresses, i);
     if (!render_checked(root, out, err)) {
-        QoreStringMaker full_desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
             err.c_str());
-        qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED",
-            "the oracle connection is denied by the sandbox", full_desc.c_str());
+        raise_denied(xsink, desc.c_str());
         return -1;
     }
     return 0;

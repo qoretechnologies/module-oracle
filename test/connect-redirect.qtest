@@ -236,9 +236,16 @@ public class ConnectRedirectTest inherits QUnit::Test {
         on_exit call_function("dbg_set_failover_enabled", False);
         hash<auto> r = openWith(allow, address);
         assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
-        assertNeq(-1, (r.desc ?? "").find("Failover"), r.desc ?? "");
+        assertEq(RestrictedDesc, r.desc);
         # the login itself was made
         assertTrue(exists lastLogin());
+        # code that gets the reason
+        r = openWith(sub (SandboxManager sm) {
+            sm.setNetworkDefaultPolicy(True);
+            sm.setUncontrolledApiPolicy(True);
+        }, address);
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertNeq(-1, (r.desc ?? "").find("Failover"), r.desc ?? "");
         # a connection without a sandbox is not affected
         Datasource ds({
             "type": "oracle",

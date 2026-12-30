@@ -74,10 +74,10 @@
       The driver asks the client whether failover is on (\c OCI_ATTR_TAF_ENABLED); the documentation of Oracle does not
       say what the client answers for a service with Application Continuity, so do not rely on a refusal there
     - a parameter that is given more than once in an \c ADDRESS, or that has parameters of its own there
-    - a parameter whose name has another character than a letter, a digit, \c "_", \c "." or \c "-", or whose value has
-      a parenthesis, an equals sign, a quote, a backslash, a number sign (<tt>\#</tt>) or a control character; this
-      applies also to the service, the server type and the instance of an Easy Connect string, and to the database name
-      of a datasource with a host.  A value can be in double quotes as a whole
+    - a parameter whose name has another character than a letter, a digit or \c "_", or whose value has a parenthesis,
+      a bracket, an equals sign, a quote, a backslash, a number sign (<tt>\#</tt>) or a control character; this applies
+      also to the service, the server type and the instance of an Easy Connect string, and to the database name of a
+      datasource with a host
     - a connect descriptor with more than 16 levels of parameters
     - Easy Connect parameters (<tt>?...</tt>) and Easy Connect strings without a service
 

@@ -1216,6 +1216,13 @@ DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, Runtim
     ora_dbg_failover_enabled = get_param_value(args, 0).getAsBool();
     return QoreValue();
 }
+
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+DLLLOCAL QoreValue ora_dbg_set_changed_targets(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    qore_oracle_targets::dbg_changed_targets = (int)get_param_value(args, 0).getAsBigInt();
+    return QoreValue();
+}
+#endif
 #endif
 
 #ifdef QORE_ORACLE_PEER_CHECK
@@ -1234,7 +1241,7 @@ int QoreOracleConnection::checkNoFailover(ExceptionSink* xsink) {
     if (!enabled) {
         return 0;
     }
-    xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connection has Transparent Application Failover, "
+    qore_oracle_targets::raise_denied(xsink, "the Oracle connection has Transparent Application Failover, "
         "which the database service can turn on: the Oracle client would make a lost connection again by itself, "
         "without a check against the sandbox; use a service without failover");
     return -1;

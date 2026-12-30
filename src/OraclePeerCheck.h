@@ -64,6 +64,7 @@
 #define QORE_ORACLE_PEER_CHECK 1
 
 #include "OracleCheckedHosts.h"
+#include "OracleConnectTargets.h"
 
 #include <dirent.h>
 #include <sys/socket.h>
@@ -91,7 +92,7 @@ public:
         sockets(before);
         return 0;
 #else
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connection cannot be checked against the sandbox "
+        qore_oracle_targets::raise_denied(xsink, "the Oracle connection cannot be checked against the sandbox "
             "on this platform: the address that the client connects to (which a listener can redirect) cannot be "
             "determined");
         return -1;
@@ -151,7 +152,8 @@ public:
                 if (!isAllowed(**mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, &check_xsink)) {
                     if (qore_dbi_msg_restricted()) {
                         check_xsink.clear();
-                        xsink->raiseException("NETWORK-ACCESS-DENIED", "the oracle connection is denied by the sandbox");
+                        xsink->raiseException("NETWORK-ACCESS-DENIED",
+                            "the oracle connection is denied by the sandbox");
                     } else {
                         if (check_xsink) {
                             check_xsink.appendLastDescription(" (the Oracle client was connected there, possibly by a "
@@ -167,7 +169,7 @@ public:
             }
         }
         if (!checked) {
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "the address that the Oracle client connected to cannot be "
+            qore_oracle_targets::raise_denied(xsink, "the address that the Oracle client connected to cannot be "
                 "determined, so the connection cannot be checked against the sandbox");
             return -1;
         }

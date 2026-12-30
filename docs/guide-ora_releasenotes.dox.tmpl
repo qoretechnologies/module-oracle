@@ -8,8 +8,8 @@
     - a connection from sandboxed code to a server that the network policy allows by its host name is no longer refused
       before the login (see @ref ora_sandbox_connections_redirect)
     - a connection from sandboxed code is refused if it has Transparent Application Failover, by \c FAILOVER_MODE in the
-      connect descriptor or by the settings of the service, or if the text of its
-      descriptor could be read in more than one way (see @ref ora_sandbox_connections_refused)
+      connect descriptor or by the settings of the service, or if a part of its connect string is not a plain value
+      (see @ref ora_sandbox_connections_refused)
     - a sandbox or thread interrupt arriving during a commit (\c Datasource::commit(),
       @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", or direct-path finish) no longer cancels the
       in-flight commit with \c OCIBreak(); interrupts are checked before sending (see @ref oracle_cancellation)

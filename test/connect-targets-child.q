@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Qore Technologies, s.r.o.
 #
 # Child process of connect-targets.qtest: opens each datasource given (a JSON list of hashes with "db" and, if set,
-# "host" and "port") from a sandboxed Program whose network policy allows everything but DeniedAddress, and prints a
+# "host", "port" and "changed": a change for dbg_set_changed_targets()) from a sandboxed Program whose network policy
+# allows everything but DeniedAddress, and prints a
 # JSON list with the result of each: {"ok": true} if it connected, else the error and its description.  It runs in
 # a process of its own so that the test can give it the environment that the Oracle client reads (TNS_ADMIN, HOME,
 # ORACLE_HOME).
@@ -55,6 +56,16 @@ tp.setSandboxManager(tsm);
 
 list<auto> rv = ();
 foreach hash<auto> conn in (parse_json(ARGV[0])) {
+    if (exists conn.changed) {
+        if (!exists_function("dbg_set_changed_targets")) {
+            push rv, {"no_hook": True};
+            continue;
+        }
+        call_function("dbg_set_changed_targets", conn.changed);
+    }
+    on_exit if (exists conn.changed) {
+        call_function("dbg_set_changed_targets", 0);
+    }
     hash<auto> r = p.callFunction("try_open", conn);
     if (r.err == "NETWORK-ACCESS-DENIED") {
         hash<auto> tr = tp.callFunction("try_open", conn);

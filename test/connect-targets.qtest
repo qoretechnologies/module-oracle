@@ -44,7 +44,9 @@ public class ConnectTargetsTest inherits QUnit::Test {
         addTestCase("a parameter of an address with parameters of its own is refused", \nestedParameter());
         addTestCase("the number of levels in a connect descriptor is limited", \levels());
         addTestCase("characters with a meaning of their own are refused", \reservedCharacters());
-        addTestCase("values in double quotes and with spaces around them are accepted", \acceptedValues());
+        addTestCase("values with spaces around them are accepted", \acceptedValues());
+        addTestCase("destinations that changed after the check are refused", \changedTargets());
+        addTestCase("a refusal does not show the value that was refused", \hiddenValues());
         addTestCase("TNS aliases from tnsnames.ora", \aliases());
         addTestCase("TNS aliases that cannot be resolved exactly are refused", \aliasRefused());
         set_return_value(main());
@@ -222,6 +224,8 @@ public class ConnectTargetsTest inherits QUnit::Test {
         hash<string, string> chars = {
             "(": "opening parenthesis",
             ")": "closing parenthesis",
+            "[": "opening bracket",
+            "]": "closing bracket",
             "=": "equals sign",
             "\"": "double quote",
             "'": "single quote",
@@ -242,7 +246,8 @@ public class ConnectTargetsTest inherits QUnit::Test {
             push rows, {"conn": {"db": v, "host": Allowed, "port": AllowedPort}, "reason": "a value has",
                 "label": "database name with a host: " + i.value};
             push rows, {"conn": {"db": "svc", "host": "127" + i.key + "0.0.1", "port": AllowedPort},
-                "reason": "a value has", "label": "host: " + i.value};
+                # an opening bracket starts an IPv6 address
+                "reason": i.key == "[" ? "cannot be checked" : "a value has", "label": "host: " + i.value};
             push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"%s\")))", addr, v)},
                 "reason": i.key == "\"" ? "connect descriptor" : "a value has", "label": "quoted value: " + i.value};
             # in the text of a descriptor, some of the characters are an error already when it is parsed
@@ -255,8 +260,18 @@ public class ConnectTargetsTest inherits QUnit::Test {
         }
         push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(\"FAILOVER_MODE\"=y)))",
             addr)}, "reason": "the name of a parameter has", "label": "a name in quotes"};
-        push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(A B=y)))", addr)},
-            "reason": "the name of a parameter has", "label": "a name with a space"};
+        foreach string name in (("A B", "A-B", "A.B")) {
+            push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(%s=y)))", addr, name)},
+                "reason": "the name of a parameter has", "label": "name " + name};
+        }
+        # a value in quotes, also as a whole
+        push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"svc\")))", addr)},
+            "reason": "a value has", "label": "a quoted service"};
+        push rows, {"conn": {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"%s\")(PORT=%d))"
+            "(CONNECT_DATA=(SERVICE_NAME=svc)))", Allowed, AllowedPort)}, "reason": "a value has",
+            "label": "a quoted host"};
+        push rows, {"conn": {"db": ez + "/\"svc\""}, "reason": "a value has",
+            "label": "a quoted service of an Easy Connect string"};
         # text that would be parameters of the descriptor
         push rows, {"conn": {"db": ez + "/svc)(FAILOVER_MODE=(TYPE=select)(METHOD=basic)"}, "reason": "a value has",
             "label": "parameters in the service"};
@@ -266,7 +281,7 @@ public class ConnectTargetsTest inherits QUnit::Test {
             push conns, row.conn;
         }
         list<hash<auto>> r = run(conns);
-        assertEq(91, r.size());
+        assertEq(112, r.size());
         foreach hash<auto> row in (rows) {
             assertRefused(r[$#], row.reason, row.label);
             assertEq(-1, (r[$#].desc ?? "").find("svc"), row.label + ": the error does not show the value");
@@ -276,21 +291,47 @@ public class ConnectTargetsTest inherits QUnit::Test {
     acceptedValues() {
         string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
         list<hash<auto>> r = run((
-            {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"my svc\")))", addr)},
-            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"%s\")(PORT=%d))"
-                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Allowed, AllowedPort)},
-            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"%s\")(PORT=1521))"
-                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Denied)},
-            {"db": sprintf("%s:%d/\"svc\"", Allowed, AllowedPort)},
+            {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME= my svc )))", addr)},
             {"db": sprintf("%s:%d/ svc : dedicated / inst", Allowed, AllowedPort)},
             {"db": sprintf("%s:%d/my_svc-1.example.com$x", Allowed, AllowedPort)},
         ));
-        assertAllowed(r[0], "quoted service");
-        assertAllowed(r[1], "quoted host");
-        assertDenied(r[2], "quoted host that the policy denies");
-        assertAllowed(r[3], "quoted service of an Easy Connect string");
-        assertAllowed(r[4], "spaces in an Easy Connect string");
-        assertAllowed(r[5], "other characters of a service name");
+        assertAllowed(r[0], "spaces in a descriptor");
+        assertAllowed(r[1], "spaces in an Easy Connect string");
+        assertAllowed(r[2], "other characters of a service name");
+    }
+
+    #! a names file can change between the check and the connection; the debug hook stands for such a change
+    changedTargets() {
+        hash<auto> conn = {"db": "svc", "host": Allowed, "port": AllowedPort};
+        hash<auto> two = {"db": sprintf("%s:%d,%s:%d/svc", Allowed, AllowedPort, Allowed, AllowedPort + 1)};
+        list<hash<auto>> r = run((two + {"changed": 1}, conn + {"changed": 2}, conn, two));
+        if (r[0].no_hook) {
+            testSkip("the module is not a debug build");
+        }
+        assertRefused(r[0], "changed after they were checked", "one destination less");
+        assertRefused(r[1], "changed after they were checked", "another port");
+        assertAllowed(r[2], "no change");
+        assertAllowed(r[3], "no change, two destinations");
+    }
+
+    #! a value of a connect string can be a secret, also for trusted code that opens a connection of sandboxed code
+    hiddenValues() {
+        const string Secret = "s3cr3tPW";
+        string cd = "(CONNECT_DATA=(SERVICE_NAME=svc))";
+        list<hash<auto>> r = run((
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=%s)(HOST=%s))%s)", Secret, Allowed, cd)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%s))%s)", Allowed, Secret, cd)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=%s))(CONNECT_DATA=(SERVICE_NAME=%s=x)))", Allowed,
+                Secret)},
+            {"db": sprintf("(DESCRIPTION=%s)", cd)},
+        ));
+        assertRefused(r[0], "only TCP connections", "a protocol");
+        assertRefused(r[1], "is not a number from 1 to 65535", "a port");
+        assertRefused(r[2], "a value has", "a service");
+        assertRefused(r[3], "has no ADDRESS", "no address");
+        foreach hash<auto> h in (r) {
+            assertEq(-1, h.trusted_desc.find(Secret), h.trusted_desc);
+        }
     }
 
     aliases() {
