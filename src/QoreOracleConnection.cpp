@@ -1187,6 +1187,12 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
    if (checkerr(rc, "QoreOracleConnection::logon() session begin", xsink)) {
        return -1;
    }
+#ifdef QORE_ORACLE_PEER_CHECK
+   // the server can turn on failover for a service, whatever the connect descriptor says, which is known only now
+   if (peer_check.isActive() && checkNoFailover(xsink)) {
+       return -1;
+   }
+#endif
    attach_guard.logged_in = true;
 
    /* set the session attribute in the service context */
@@ -1201,6 +1207,39 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
    QoreOracleSimpleStatement stmt(*this);
    return stmt.exec(session_sql, sizeof(session_sql), xsink);
 }
+
+#ifdef DEBUG
+//! set by a test: connections count as having failover
+static std::atomic<bool> ora_dbg_failover_enabled{false};
+
+DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    ora_dbg_failover_enabled = get_param_value(args, 0).getAsBool();
+    return QoreValue();
+}
+#endif
+
+#ifdef QORE_ORACLE_PEER_CHECK
+int QoreOracleConnection::checkNoFailover(ExceptionSink* xsink) {
+    // the attribute is an int (boolean) or a ub4, depending on the version of the client
+    ub4 enabled = 0;
+    if (checkerr(OCIAttrGet(srvhp, OCI_HTYPE_SERVER, &enabled, nullptr, OCI_ATTR_TAF_ENABLED, errhp),
+            "QoreOracleConnection::checkNoFailover()", xsink)) {
+        return -1;
+    }
+#ifdef DEBUG
+    if (ora_dbg_failover_enabled) {
+        enabled = 1;
+    }
+#endif
+    if (!enabled) {
+        return 0;
+    }
+    xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connection has Transparent Application Failover, "
+        "which the database service can turn on: the Oracle client would make a lost connection again by itself, "
+        "without a check against the sandbox; use a service without failover");
+    return -1;
+}
+#endif
 
 int QoreOracleConnection::descriptorAlloc(void** descpp, unsigned type, const char* who, ExceptionSink* xsink) {
    return checkerr(OCIDescriptorAlloc(*env, descpp, type, 0, 0), who, xsink);

@@ -39,6 +39,12 @@ public class ConnectTargetsTest inherits QUnit::Test {
         addTestCase("Easy Connect strings", \ezConnect());
         addTestCase("connect descriptors and failover lists", \descriptors());
         addTestCase("what cannot be checked is refused", \refused());
+        addTestCase("descriptors with FAILOVER_MODE are refused", \failoverMode());
+        addTestCase("a parameter given twice in an address is refused", \parameterTwice());
+        addTestCase("a parameter of an address with parameters of its own is refused", \nestedParameter());
+        addTestCase("the number of levels in a connect descriptor is limited", \levels());
+        addTestCase("characters with a meaning of their own are refused", \reservedCharacters());
+        addTestCase("values in double quotes and with spaces around them are accepted", \acceptedValues());
         addTestCase("TNS aliases from tnsnames.ora", \aliases());
         addTestCase("TNS aliases that cannot be resolved exactly are refused", \aliasRefused());
         set_return_value(main());
@@ -116,6 +122,175 @@ public class ConnectTargetsTest inherits QUnit::Test {
         assertRefused(r[4], "parameters", "Easy Connect parameters");
         assertRefused(r[5], "without a service", "Easy Connect without a service");
         assertRefused(r[6], "parentheses", "malformed descriptor");
+    }
+
+    #! the client would make the connection again by itself, also to the connect identifier in BACKUP
+    failoverMode() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        string admin = tmp.path + "/failover";
+        mkdir(admin);
+        writeFile(admin + "/tnsnames.ora", sprintf("qtest_failover = (DESCRIPTION = %s (CONNECT_DATA = "
+            "(SERVICE_NAME = svc)(FAILOVER_MODE = (TYPE = select)(METHOD = basic))))\n", addr));
+        list<string> modes = (
+            "(FAILOVER_MODE=(BACKUP=other)(TYPE=session)(METHOD=preconnect))",
+            "(FAILOVER_MODE=(TYPE=none))",
+            "( failover_mode = (type = select))",
+            "(FAILOVER_MODE=)",
+        );
+        list<hash<auto>> conns = ();
+        foreach string mode in (modes) {
+            push conns, {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)%s))", addr, mode)};
+        }
+        conns += (
+            # not in its usual place
+            {"db": sprintf("(DESCRIPTION=(FAILOVER_MODE=(TYPE=select))%s(CONNECT_DATA=(SERVICE_NAME=svc)))", addr)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(FAILOVER_MODE=(TYPE=select)))"
+                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Allowed, AllowedPort)},
+            {"db": sprintf("(DESCRIPTION_LIST=(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)))"
+                "(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(FAILOVER_MODE=(TYPE=select)))))", addr, addr)},
+            {"db": "qtest_failover"},
+            # a list of addresses is used only while connecting
+            {"db": sprintf("(DESCRIPTION=(FAILOVER=on)(ADDRESS_LIST=%s%s)(CONNECT_DATA=(SERVICE_NAME=svc)))", addr,
+                addr)},
+        );
+        list<hash<auto>> r = run(conns, {"TNS_ADMIN": admin});
+        assertEq(9, r.size());
+        for (int i = 0; i < 8; ++i) {
+            assertRefused(r[i], "FAILOVER_MODE", conns[i].db);
+        }
+        assertAllowed(r[8], "FAILOVER=on");
+    }
+
+    #! only the first parameter of a name would be checked, and the client gets all of them
+    parameterTwice() {
+        string cd = "(CONNECT_DATA=(SERVICE_NAME=svc))";
+        hash<string, string> addresses = {
+            "PORT": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(PORT=1521)", Allowed, AllowedPort),
+            "HOST": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(host = %s)", Allowed, AllowedPort, Denied),
+            "PROTOCOL": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(PROTOCOL=TCPS)", Allowed, AllowedPort),
+            "SEND_BUF_SIZE": sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)(SEND_BUF_SIZE=9000)(SEND_BUF_SIZE=9000)",
+                Allowed, AllowedPort),
+        };
+        list<hash<auto>> conns = ();
+        foreach string address in (addresses.iterator()) {
+            push conns, {"db": sprintf("(DESCRIPTION=(ADDRESS=%s)%s)", address, cd)};
+        }
+        list<hash<auto>> r = run(conns);
+        foreach string name in (keys addresses) {
+            assertRefused(r[$#], name + " more than once", name);
+        }
+    }
+
+    #! a parameter inside a parameter of an address would reach the client without a check
+    nestedParameter() {
+        string addr = sprintf("(PROTOCOL=TCP)(HOST=%s)(PORT=%d)", Allowed, AllowedPort);
+        hash<string, string> inner = {
+            "ADDRESS": sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=1521))", Denied),
+            "ADDRESS_LIST": sprintf("(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=1521)))", Denied),
+            "OTHER": "(OTHER=(X=y))",
+        };
+        list<hash<auto>> conns = ();
+        foreach string text in (inner.iterator()) {
+            push conns, {"db": sprintf("(DESCRIPTION=(ADDRESS=%s%s)(CONNECT_DATA=(SERVICE_NAME=svc)))", addr, text)};
+        }
+        list<hash<auto>> r = run(conns);
+        foreach string name in (keys inner) {
+            assertRefused(r[$#], "parameter " + name + " in an ADDRESS", name);
+        }
+    }
+
+    #! a connect descriptor has at most 16 levels of parameters
+    levels() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        # DESCRIPTION is the first level
+        code<string(int)> get = string sub (int levels) {
+            return sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc))%sy%s)", addr, strmul("(X=", levels - 1),
+                strmul(")", levels - 1));
+        };
+        list<hash<auto>> r = run((
+            {"db": get(16)},
+            {"db": get(17)},
+        ));
+        assertAllowed(r[0], "16 levels");
+        assertRefused(r[1], "more than 16 levels", "17 levels");
+    }
+
+    #! the client could read the descriptor in another way than it was checked
+    reservedCharacters() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        string ez = sprintf("%s:%d", Allowed, AllowedPort);
+        hash<string, string> chars = {
+            "(": "opening parenthesis",
+            ")": "closing parenthesis",
+            "=": "equals sign",
+            "\"": "double quote",
+            "'": "single quote",
+            "\\": "backslash",
+            "#": "number sign",
+            "\n": "newline",
+            "\t": "tab",
+            chr(1): "control character",
+            chr(127): "delete",
+        };
+        # each entry: the connection, the expected reason and the label
+        list<hash<auto>> rows = ();
+        foreach hash<auto> i in (chars.pairIterator()) {
+            string v = "s" + i.key + "x";
+            push rows, {"conn": {"db": ez + "/" + v}, "reason": "a value has", "label": "service: " + i.value};
+            push rows, {"conn": {"db": ez + "/svc:" + v}, "reason": "a value has", "label": "server: " + i.value};
+            push rows, {"conn": {"db": ez + "/svc/" + v}, "reason": "a value has", "label": "instance: " + i.value};
+            push rows, {"conn": {"db": v, "host": Allowed, "port": AllowedPort}, "reason": "a value has",
+                "label": "database name with a host: " + i.value};
+            push rows, {"conn": {"db": "svc", "host": "127" + i.key + "0.0.1", "port": AllowedPort},
+                "reason": "a value has", "label": "host: " + i.value};
+            push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"%s\")))", addr, v)},
+                "reason": i.key == "\"" ? "connect descriptor" : "a value has", "label": "quoted value: " + i.value};
+            # in the text of a descriptor, some of the characters are an error already when it is parsed
+            push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=%s)))", addr, v)},
+                "reason": inlist(i.key, ("(", ")", "\"")) ? "connect descriptor" : "a value has",
+                "label": "value: " + i.value};
+            push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(%s=y)))", addr, v)},
+                "reason": inlist(i.key, ("(", ")")) ? "connect descriptor" : (i.key == "=" ? "a value has"
+                    : "the name of a parameter has"), "label": "name: " + i.value};
+        }
+        push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(\"FAILOVER_MODE\"=y)))",
+            addr)}, "reason": "the name of a parameter has", "label": "a name in quotes"};
+        push rows, {"conn": {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=svc)(A B=y)))", addr)},
+            "reason": "the name of a parameter has", "label": "a name with a space"};
+        # text that would be parameters of the descriptor
+        push rows, {"conn": {"db": ez + "/svc)(FAILOVER_MODE=(TYPE=select)(METHOD=basic)"}, "reason": "a value has",
+            "label": "parameters in the service"};
+
+        list<hash<auto>> conns = ();
+        foreach hash<auto> row in (rows) {
+            push conns, row.conn;
+        }
+        list<hash<auto>> r = run(conns);
+        assertEq(91, r.size());
+        foreach hash<auto> row in (rows) {
+            assertRefused(r[$#], row.reason, row.label);
+            assertEq(-1, (r[$#].desc ?? "").find("svc"), row.label + ": the error does not show the value");
+        }
+    }
+
+    acceptedValues() {
+        string addr = sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", Allowed, AllowedPort);
+        list<hash<auto>> r = run((
+            {"db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=\"my svc\")))", addr)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"%s\")(PORT=%d))"
+                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Allowed, AllowedPort)},
+            {"db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=\"%s\")(PORT=1521))"
+                "(CONNECT_DATA=(SERVICE_NAME=svc)))", Denied)},
+            {"db": sprintf("%s:%d/\"svc\"", Allowed, AllowedPort)},
+            {"db": sprintf("%s:%d/ svc : dedicated / inst", Allowed, AllowedPort)},
+            {"db": sprintf("%s:%d/my_svc-1.example.com$x", Allowed, AllowedPort)},
+        ));
+        assertAllowed(r[0], "quoted service");
+        assertAllowed(r[1], "quoted host");
+        assertDenied(r[2], "quoted host that the policy denies");
+        assertAllowed(r[3], "quoted service of an Easy Connect string");
+        assertAllowed(r[4], "spaces in an Easy Connect string");
+        assertAllowed(r[5], "other characters of a service name");
     }
 
     aliases() {

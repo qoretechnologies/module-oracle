@@ -11,8 +11,11 @@
 #
 # A fake listener of the test (on 127.0.0.3) answers the connect request with a REDIRECT to the listener of the test
 # database (QORE_ORACLE_LISTENER, host:port, default oracle:1521, as in CI); the sandbox allows the fake listener and
-# denies or allows the database's address.  That no login reached the database is shown by the LAST_LOGIN of a user
-# of the test, which only a login changes.
+# denies or allows the database's address.  Each row has a user of its own, whose LAST_LOGIN shows if a login reached
+# the database: it has no value before the first login.
+#
+# A policy can also allow the database by its host name: the address that the client is connected to is checked with the
+# host of the connection that gave it, and an address that no host of the connection gave is checked by itself.
 
 %modern
 %no-child-restrictions
@@ -22,9 +25,10 @@
 
 %exec-class ConnectRedirectTest
 
-#! the user of the test
-const TestUser = "QTEST_REDIRECT";
 const TestPass = "Qtest_redirect_1";
+
+#! the text of each refusal for sandboxed code; a sandbox that allows uncontrolled APIs gets the reason (qore#10174)
+const RestrictedDesc = "the oracle connection is denied by the sandbox";
 
 public class ConnectRedirectTest inherits QUnit::Test {
     private {
@@ -38,6 +42,12 @@ public class ConnectRedirectTest inherits QUnit::Test {
         int fake_port;
         Counter stop(1);
         Counter running(1);
+        #! called for a connect request before it is answered
+        *code on_request;
+        #! the user of the current row
+        string user;
+        #! the users that were created
+        list<string> users = ();
     }
 
     constructor() : QUnit::Test("Oracle connect redirect", "1.0", \ARGV) {
@@ -45,6 +55,14 @@ public class ConnectRedirectTest inherits QUnit::Test {
         addTestCase("a redirect to an address that the sandbox allows works", \allowed());
         addTestCase("a sandbox that allows uncontrolled APIs but restricts the network refuses the redirect",
             \deniedUncontrolledApis());
+        addTestCase("a sandbox that allows the server by its host name only", \hostNameTest());
+        addTestCase("a host name of the connection that gave the address of the redirect", \redirectToHostTest());
+        addTestCase("a redirect to an address that no host of the connection gave", \redirectWithoutHostTest());
+        addTestCase("a policy that changes while the client connects", \policyChangeTest());
+        addTestCase("a sandbox that allows the server by its address only", \addressTest());
+        addTestCase("an allowed host name in a denied range", \deniedRangeTest());
+        addTestCase("two hosts of the connection gave the address of the redirect", \twoHostsTest());
+        addTestCase("a sandboxed connection with failover is closed after the login", \failoverTest());
         set_return_value(main());
     }
 
@@ -65,16 +83,6 @@ public class ConnectRedirectTest inherits QUnit::Test {
                 (ex.desc =~ x/\b(ORA-[0-9]+)\b/)[0] ?? "no ORA code"));
         }
         service = ENV.QORE_ORACLE_SERVICE ?? ENV.ORACLE_PDB ?? "FREEPDB1";
-        Datasource ds(sysconnstr);
-        try {
-            ds.exec(sprintf("create user %s identified by \"%s\"", TestUser, TestPass));
-        } catch (hash<ExceptionInfo> ex) {
-            if (ex.desc !~ /ORA-01920/) {
-                rethrow;
-            }
-        }
-        ds.exec(sprintf("grant create session to %s", TestUser));
-        ds.commit();
         # the fake listener: a REDIRECT for each connect request
         fake.bind("127.0.0.3:0", True);
         fake.listen();
@@ -86,36 +94,193 @@ public class ConnectRedirectTest inherits QUnit::Test {
         stop.dec();
         running.waitForZero(10s);
         fake.close();
+        Datasource ds(sysconnstr);
+        foreach string name in (users) {
+            ds.exec(sprintf("drop user %s cascade", name));
+        }
+        ds.commit();
+    }
+
+    #! creates the user of a row
+    setUp() {
+        user = sprintf("QTEST_REDIRECT_%d_%d", getpid(), users.size());
+        Datasource ds(sysconnstr);
+        ds.exec(sprintf("create user %s identified by \"%s\"", user, TestPass));
+        users += user;
+        ds.exec(sprintf("grant create session to %s", user));
+        ds.commit();
     }
 
     denied() {
-        *date before = lastLogin();
         hash<auto> r = open(True);
         assertEq("NETWORK-ACCESS-DENIED", r.err, "the redirect is refused: " + (r.desc ?? ""));
-        assertNeq(-1, (r.desc ?? "").find("refused before the login"), r.desc ?? "");
+        assertEq(RestrictedDesc, r.desc);
         # no login reached the database
-        assertEq(before, lastLogin(), "no login");
+        assertNothing(lastLogin(), "no login");
     }
 
     #! the policy of a sandbox that allows uncontrolled APIs restricts the network all the same
     deniedUncontrolledApis() {
-        *date before = lastLogin();
         hash<auto> r = open(True, True);
         assertEq("NETWORK-ACCESS-DENIED", r.err, "the redirect is refused: " + (r.desc ?? ""));
         assertNeq(-1, (r.desc ?? "").find("refused before the login"), r.desc ?? "");
-        assertEq(before, lastLogin(), "no login");
+        assertNothing(lastLogin(), "no login");
     }
 
     allowed() {
-        *date before = lastLogin();
         hash<auto> r = open(False);
         assertTrue(r.ok, "the redirect is followed and the login works: " + (r.desc ?? ""));
-        assertTrue(!before || lastLogin() > before, "the login reached the database");
+        assertTrue(exists lastLogin(), "the login reached the database");
+    }
+
+    #! the address of the listener is checked with the host name that gave it
+    hostNameTest() {
+        needHostName();
+        hash<auto> r = openWith(sub (SandboxManager sm) { sm.addNetworkAllowedHost(listener_host); },
+            getAddress(listener_host, listener_port));
+        assertTrue(r.ok, "the login works: " + (r.desc ?? ""));
+        assertTrue(exists lastLogin(), "the login reached the database");
+
+        # the control: another allowed name does not allow it
+        r = openWith(sub (SandboxManager sm) { sm.addNetworkAllowedHost("other.example.com"); },
+            getAddress(listener_host, listener_port));
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+    }
+
+    #! the redirect leads to an address that was checked for the second host of the same connection
+    redirectToHostTest() {
+        needHostName();
+        hash<auto> r = openWith(sub (SandboxManager sm) {
+            sm.addNetworkAllowedIPRange("127.0.0.3/32");
+            sm.addNetworkAllowedHost(listener_host);
+        }, getAddress("127.0.0.3", fake_port) + getAddress(listener_host, listener_port));
+        assertTrue(r.ok, "the login works: " + (r.desc ?? ""));
+        assertTrue(exists lastLogin(), "the login reached the database");
+    }
+
+    #! an allowed name does not cover an address that the connection did not get from it
+    redirectWithoutHostTest() {
+        needHostName();
+        hash<auto> r = openWith(sub (SandboxManager sm) {
+            # the name of the first server is allowed too: it says nothing about the address of the redirect
+            sm.addNetworkAllowedHost("127.0.0.3");
+            sm.addNetworkAllowedHost(listener_host);
+        }, getAddress("127.0.0.3", fake_port));
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertEq(RestrictedDesc, r.desc);
+        assertNothing(lastLogin(), "no login");
+    }
+
+    #! the address is checked with the policy at the time of the check, also with an allowed host
+    policyChangeTest() {
+        needHostName();
+        on_exit remove on_request;
+        hash<auto> r = openWith(sub (SandboxManager sm) {
+            sm.addNetworkAllowedIPRange("127.0.0.3/32");
+            sm.addNetworkAllowedHost(listener_host);
+            on_request = sub () { sm.addNetworkDeniedIPRange(listener_addr + "/32"); };
+        }, getAddress("127.0.0.3", fake_port) + getAddress(listener_host, listener_port));
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertEq(RestrictedDesc, r.desc);
+        assertNothing(lastLogin(), "no login");
+    }
+
+    addressTest() {
+        foreach string host in ((listener_host, listener_addr)) {
+            hash<auto> r = openWith(sub (SandboxManager sm) { sm.addNetworkAllowedIPRange(listener_addr + "/32"); },
+                getAddress(host, listener_port));
+            assertTrue(r.ok, sprintf("%s: %s", host == listener_addr ? "address" : "name", r.desc ?? ""));
+        }
+    }
+
+    deniedRangeTest() {
+        hash<auto> r = openWith(sub (SandboxManager sm) {
+            sm.addNetworkAllowedHost(listener_host);
+            sm.addNetworkDeniedIPRange(listener_addr + "/32");
+        }, getAddress(listener_host, listener_port));
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertNothing(lastLogin(), "no login");
+    }
+
+    #! one allowed host of the connection is enough, also if another one that gave the same address is not allowed
+    twoHostsTest() {
+        needHostName();
+        on_exit remove on_request;
+        foreach bool allow in ((True, False)) {
+            string addresses = getAddress("127.0.0.3", fake_port) + getAddress(listener_addr, listener_port)
+                + getAddress(listener_host, listener_port);
+            hash<auto> r = openWith(sub (SandboxManager sm) {
+                # all are allowed before the attach
+                sm.setNetworkDefaultPolicy(True);
+                sm.addNetworkAllowedHost(allow ? listener_host : "other.example.com");
+                on_request = sub () { sm.setNetworkDefaultPolicy(False); };
+            }, addresses);
+            if (allow) {
+                assertTrue(r.ok, "the second host is allowed: " + (r.desc ?? ""));
+                assertTrue(exists lastLogin(), "the login reached the database");
+            } else {
+                assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+                assertEq(RestrictedDesc, r.desc);
+            }
+        }
+    }
+
+    #! the service can have failover turned on, which is known after the login; the debug hook stands for such a service
+    failoverTest() {
+        if (!exists_function("dbg_set_failover_enabled")) {
+            testSkip("the module is not a debug build");
+        }
+        code allow = sub (SandboxManager sm) { sm.setNetworkDefaultPolicy(True); };
+        string address = getAddress(listener_host, listener_port);
+        call_function("dbg_set_failover_enabled", True);
+        on_exit call_function("dbg_set_failover_enabled", False);
+        hash<auto> r = openWith(allow, address);
+        assertEq("NETWORK-ACCESS-DENIED", r.err, r.desc ?? "");
+        assertNeq(-1, (r.desc ?? "").find("Failover"), r.desc ?? "");
+        # the login itself was made
+        assertTrue(exists lastLogin());
+        # a connection without a sandbox is not affected
+        Datasource ds({
+            "type": "oracle",
+            "user": user,
+            "pass": TestPass,
+            "db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=%s)))", address, service),
+        });
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        ds.close();
+        # the client's own answer
+        call_function("dbg_set_failover_enabled", False);
+        r = openWith(allow, address);
+        assertTrue(r.ok, r.desc ?? "");
+    }
+
+    #! the rows about a host name need a listener that is given by one
+    private needHostName() {
+        if (listener_host == listener_addr) {
+            testSkip("QORE_ORACLE_LISTENER has an address and no host name");
+        }
+    }
+
+    private static string getAddress(string host, int port) {
+        return sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", host, port);
     }
 
     #! opens a connection through the fake listener from a sandboxed Program that denies the database's address
     #! (\a deny) or allows it
     private hash<auto> open(bool deny, *bool uncontrolled_apis) {
+        return openWith(sub (SandboxManager sm) {
+            sm.setNetworkDefaultPolicy(True);
+            if (deny) {
+                sm.addNetworkDeniedIPRange(listener_addr + "/32");
+            }
+            if (uncontrolled_apis) {
+                sm.setUncontrolledApiPolicy(True);
+            }
+        }, getAddress("127.0.0.3", fake_port));
+    }
+
+    #! opens a connection to the addresses from a sandboxed Program with the network policy that the closure sets
+    private hash<auto> openWith(code set_policy, string addresses) {
         Program p(PO_NEW_STYLE);
         p.parse("hash<auto> sub try_open(hash<auto> conn) {
     try {
@@ -128,13 +293,9 @@ public class ConnectRedirectTest inherits QUnit::Test {
     }
 }", "sandboxed");
         SandboxManager sm();
-        sm.setNetworkDefaultPolicy(True);
-        if (deny) {
-            sm.addNetworkDeniedIPRange(listener_addr + "/32");
-        }
-        if (uncontrolled_apis) {
-            sm.setUncontrolledApiPolicy(True);
-        }
+        # nothing is allowed that the test does not allow
+        sm.setNetworkDefaultPolicy(False);
+        set_policy(sm);
 %ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
         # allow raw datasources (qore#8320, qore#8455): the sandboxed code chooses the connection target, which the
         # destination check is tested on
@@ -143,17 +304,16 @@ public class ConnectRedirectTest inherits QUnit::Test {
         p.setSandboxManager(sm);
         return p.callFunction("try_open", {
             "type": "oracle",
-            "user": TestUser,
+            "user": user,
             "pass": TestPass,
-            "db": sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.3)(PORT=%d))(CONNECT_DATA=(SERVICE_NAME=%s)))",
-                fake_port, service),
+            "db": sprintf("(DESCRIPTION=%s(CONNECT_DATA=(SERVICE_NAME=%s)))", addresses, service),
         });
     }
 
-    #! returns the LAST_LOGIN of the user of the test
+    #! returns the LAST_LOGIN of the user of the row
     private *date lastLogin() {
         Datasource ds(sysconnstr);
-        return ds.selectRow("select last_login from dba_users where username = %v", TestUser).last_login;
+        return ds.selectRow("select last_login from dba_users where username = %v", user).last_login;
     }
 
     #! answers each connect request with a REDIRECT to the database's listener
@@ -172,6 +332,9 @@ public class ConnectRedirectTest inherits QUnit::Test {
                 int len = (hdr[0] << 8) | hdr[1];
                 if (len > 8) {
                     c.recvBinary(len - 8, 5s);
+                }
+                if (on_request) {
+                    on_request();
                 }
                 # REDIRECT (packet type 5): the length of the data, then the data
                 binary body = binary(chr(redirect.size() >> 8) + chr(redirect.size() & 0xff)) + redirect;

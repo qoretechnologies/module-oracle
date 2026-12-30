@@ -45,6 +45,12 @@
     that the policy allows proceeds (so a redirect within the allowed addresses works), and one to an address that it
     does not allow, or whose address cannot be determined, is detached and refused with \c NETWORK-ACCESS-DENIED.
 
+    A policy can allow the server by its host name (\c SandboxManager::addNetworkAllowedHost()): the address is checked
+    with the host of the connection that it was resolved from before the attach; if several hosts of the connection gave
+    it, one that the policy allows is enough.  The address of a redirect that no host of the connection gave is checked
+    by itself, so the policy must allow it by an address range or by its default policy.  A denied range always takes
+    precedence.
+
     The address is read from the TCP sockets that the attach opened (Linux: \c /proc/self/fd and \c getpeername());
     a socket that another thread opened at the same time is checked too, which can refuse a connection but never
     allow one.  On other platforms, connections that a restricting sandbox chose are refused for now.
@@ -61,6 +67,18 @@
       checked numeric address would replace (see module-oracle issue 104)
     - other protocols than TCP (\c IPC, \c BEQ)
     - connections through an HTTPS proxy (\c HTTPS_PROXY)
+    - connections with Transparent Application Failover, as the Oracle client makes a lost connection again by itself
+      then, without a new check: a connect descriptor with \c FAILOVER_MODE is refused before the client connects,
+      and a connection to a service that has failover turned on by the server is closed right after the login.  A list
+      of addresses with \c FAILOVER=on is not affected: it is used only while connecting, and each address is checked.
+      The driver asks the client whether failover is on (\c OCI_ATTR_TAF_ENABLED); the documentation of Oracle does not
+      say what the client answers for a service with Application Continuity, so do not rely on a refusal there
+    - a parameter that is given more than once in an \c ADDRESS, or that has parameters of its own there
+    - a parameter whose name has another character than a letter, a digit, \c "_", \c "." or \c "-", or whose value has
+      a parenthesis, an equals sign, a quote, a backslash, a number sign (<tt>\#</tt>) or a control character; this
+      applies also to the service, the server type and the instance of an Easy Connect string, and to the database name
+      of a datasource with a host.  A value can be in double quotes as a whole
+    - a connect descriptor with more than 16 levels of parameters
     - Easy Connect parameters (<tt>?...</tt>) and Easy Connect strings without a service
 
     @section ora_sandbox_connections_options Driver Options

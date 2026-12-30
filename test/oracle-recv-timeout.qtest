@@ -267,13 +267,27 @@ class OracleRecvTimeoutTest inherits QUnit::Test {
     testNextUse() {
         Datasource ds = getTableConnection();
         on_exit ds.rollback();
+        Datasource other(connstr);
+        on_exit other.rollback();
+        # without the timeout: the first row of a new table can take the server longer
+        other.exec("insert into " + Table + " values (10)");
+        other.commit();
         auto sid = ds.selectRow(SidSql).sid;
-        # the block commits a row before it waits: executed again, it would commit a second one
-        assertThrows("DBI:ORACLE:OCI-ERROR", "ORA-12609", \ds.exec(), sprintf("begin insert into %s values (1); "
-            "commit; dbms_session.sleep(60); end;", Table));
+        # the session holds a row lock until it ends, but the driver is in no transaction
+        assertEq(10, ds.selectRow("select a from " + Table + " where a = 10 for update").a);
+        assertFalse(ds.inTransaction());
+        # the block commits a row in a transaction of its own, which keeps the lock, before it waits longer than the
+        # timeout: executed again, it would commit a second one
+        assertThrows("DBI:ORACLE:OCI-ERROR", "ORA-12609", \ds.exec(), sprintf("declare procedure add_row is pragma "
+            "autonomous_transaction; begin insert into %s values (1); commit; end; begin add_row; "
+            "dbms_session.sleep(3); end;", Table));
         # an error in a transaction leaves the transaction to the caller, as for any statement error
         ds.rollback();
-        assertEq(1, ds.selectRow("select count(1) c from " + Table).c, "the statement is not executed again");
+        # returns when the old session has ended: the timeout says nothing about how far the server is with the block
+        assertEq(10, other.selectRow("select a from " + Table + " where a = 10 for update wait 60").a);
+        assertEq(1, other.selectRow("select count(1) c from " + Table + " where a = 1").c,
+            "the statement is not executed again");
+        other.rollback();
         # a new session
         auto new_sid = ds.selectRow(SidSql).sid;
         assertNeq(sid, new_sid, "the next use has a new session");
