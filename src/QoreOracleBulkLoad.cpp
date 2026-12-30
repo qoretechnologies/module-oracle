@@ -729,13 +729,13 @@ public:
             // connection is destroyed, so the new one cannot have its address
             const OCISvcCtx* svchp = conn.svchp;
             sword rc = OCI_ERROR;
-            {
+            if (success) {
+                // Do not register QoreOracleCancelHelper around OCIDirPathFinish(): it commits
+                // the loaded rows, so cancelling it once sent leaves the outcome unknown.
+                rc = OCIDirPathFinish(ctx, conn.errhp);
+            } else {
                 QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-                if (success && cancel_helper.checkCancel(xsink, "finishing Oracle direct-path load")) {
-                    success = false;
-                    cleanup_ok = false;
-                }
-                rc = success ? OCIDirPathFinish(ctx, conn.errhp) : OCIDirPathAbort(ctx, conn.errhp);
+                rc = OCIDirPathAbort(ctx, conn.errhp);
             }
             prepared = false;
             // OCIDirPathFinish() commits the rows

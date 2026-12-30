@@ -1211,7 +1211,7 @@ int QoreOracleConnection::handleAlloc(void** hndlpp, unsigned type, const char* 
 }
 
 int QoreOracleConnection::commit(ExceptionSink* xsink) {
-   if (qore_check_cancel(xsink)) {
+   if (qore_check_cancel(xsink, "committing Oracle transaction")) {
       return -1;
    }
    // the commit's round trip carries any session attribute change, so the session reports the
@@ -1219,18 +1219,12 @@ int QoreOracleConnection::commit(ExceptionSink* xsink) {
    if (applyThreadSessionInfo(xsink)) {
       return -1;
    }
-   sword rc = OCI_ERROR;
-   bool cancelled = false;
-   {
-      QoreOracleCancelHelper cancel_helper(svchp, errhp);
-      cancelled = cancel_helper.checkCancel(xsink, "committing Oracle transaction");
-      if (!cancelled) {
-         rc = OCITransCommit(svchp, errhp, (ub4) 0);
-      }
-   }
-   if (cancelled) {
+   if (qore_check_cancel(xsink, "committing Oracle transaction")) {
       return -1;
    }
+   // Do not register QoreOracleCancelHelper around OCITransCommit(): once the commit is sent,
+   // cancelling it with OCIBreak() leaves the transaction outcome unknown.
+   sword rc = OCITransCommit(svchp, errhp, (ub4) 0);
    OracleCommitCall call(OracleCommitKind::Commit);
    if (checkerr(rc, "QoreOracleConnection:commit()", xsink, nullptr, &call)) {
       // the connection can have been deleted here

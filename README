@@ -6,6 +6,7 @@ BUILD AND INSTALL below)
 
 The "oracle" DBI driver is stable and has been extensively tested.
 *) transaction management is supported
+*) transaction commits (and direct-path load finishes) check for interrupts before sending and are not cancelled once in flight
 *) automatic transparent character set conversion is supported when necessary
 *) threading support
 *) it's possible to call functions and procedures

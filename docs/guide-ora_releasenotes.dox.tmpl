@@ -5,6 +5,9 @@
     @tableofcontents
 
     @section oracle3_5_0 oracle Driver Version 3.5.0
+    - a sandbox or thread interrupt arriving during a commit (\c Datasource::commit(),
+      @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", or direct-path finish) no longer cancels the
+      in-flight commit with \c OCIBreak(); interrupts are checked before sending (see @ref oracle_cancellation)
     - added the \c max_response_size datasource option (default \c 0 = no limit) to cap single-query result size
       (including streaming \c BLOB and \c CLOB reads) and raise \c DBI:ORACLE:RESPONSE-SIZE-ERROR when exceeded
       (see @ref oracle_response_size, <a href="https://github.com/qoretechnologies/qore/issues/10299">qore#10299</a>)

@@ -7,6 +7,9 @@
 //   W_ARM      - path to a marker file; shim does nothing until it exists
 //   W_MODE     - "piece": before the registerCancelCallback() following OCI_FIRST_PIECE of OCILobWrite2()
 //                "before": before registerCancelCallback() of the armed call
+//                "commit": inside OCITransCommit() before calling the real OCI function
+//                "bulk_finish": inside OCIDirPathFinish() before calling the real OCI function
+//   W_BREAK_FILE - optional path; created if OCIBreak() is called while W_ARM exists
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
@@ -37,6 +40,43 @@ static void trigger_interrupt() {
             close(fd);
         }
     }
+}
+
+extern "C" int OCIBreak(void* hndlp, void* errhp) {
+    using fn_t = int (*)(void*, void*);
+    static fn_t real = reinterpret_cast<fn_t>(dlsym(RTLD_NEXT, "OCIBreak"));
+    const char* break_file = getenv("W_BREAK_FILE");
+    const char* arm = getenv("W_ARM");
+    if (break_file && arm && !access(arm, F_OK)) {
+        int fd = open(break_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (fd >= 0) {
+            if (write(fd, "break\n", 6) < 0) {}
+            close(fd);
+        }
+    }
+    return real(hndlp, errhp);
+}
+
+extern "C" int OCITransCommit(void* svchp, void* errhp, unsigned int flags) {
+    using fn_t = int (*)(void*, void*, unsigned int);
+    static fn_t real = reinterpret_cast<fn_t>(dlsym(RTLD_NEXT, "OCITransCommit"));
+    const char* mode = getenv("W_MODE");
+    const char* arm = getenv("W_ARM");
+    if (!done && mode && arm && !strcmp(mode, "commit") && !access(arm, F_OK)) {
+        trigger_interrupt();
+    }
+    return real(svchp, errhp, flags);
+}
+
+extern "C" int OCIDirPathFinish(void* dpctx, void* errhp) {
+    using fn_t = int (*)(void*, void*);
+    static fn_t real = reinterpret_cast<fn_t>(dlsym(RTLD_NEXT, "OCIDirPathFinish"));
+    const char* mode = getenv("W_MODE");
+    const char* arm = getenv("W_ARM");
+    if (!done && mode && arm && !strcmp(mode, "bulk_finish") && !access(arm, F_OK)) {
+        trigger_interrupt();
+    }
+    return real(dpctx, errhp);
 }
 
 extern "C" int OCILobWrite2(void* a, void* b, void* c, void* d, void* e, unsigned char f, void* g,
