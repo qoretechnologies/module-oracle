@@ -26,6 +26,8 @@ class OracleNumberLocaleTest inherits QUnit::Test {
             \bindPlaceholderLocaleIndependentTest());
         addTestCase("preserve full 38-digit precision and extreme exponents",
             \fullPrecisionTest());
+        addTestCase("collection of NUMBER preserves 38 digits, fractions, and NULL under comma NLS",
+            \collectionNumberTest());
         addTestCase("reject NaN, Inf, and out-of-range NUMBER binds",
             \negativeBindTest());
         set_return_value(main());
@@ -186,6 +188,38 @@ class OracleNumberLocaleTest inherits QUnit::Test {
             assertEq("number", sr.v.type(), sprintf("optimal type for %y", sv));
             assertEq(sv, sr.v, sprintf("optimal value for %y", sv));
         }
+    }
+
+    private collectionNumberTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        string tname = "t_num_coll376_" + getpid();
+        ds.exec("create or replace type " + tname + " as table of number");
+        on_exit {
+            try {
+                ds.exec("drop type " + tname + " force");
+            } catch () {
+            }
+        }
+
+        number n38 = 12345678901234567890123456789012345678n;
+        number frac = 12345.67890123456789n;
+        number neg_frac = -0.000123456789n;
+        list<auto> expected = (n38, frac, neg_frac, NULL, 0);
+
+        # Fetch collection constructed in SQL
+        hash<auto> r = ds.selectRow(
+            "select " + tname + "(12345678901234567890123456789012345678, "
+            "12345.67890123456789, -0.000123456789, null, 0) as c from dual"
+        );
+        assertEq(expected, r.c);
+
+        # Bind collection of arbitrary-precision numbers and read it back
+        hash<auto> r2 = ds.selectRow("select %v as c from dual",
+            bindOracleCollection(tname, (n38, frac, neg_frac, NULL, 0n)));
+        assertEq(expected, r2.c);
     }
 
     private negativeBindTest() {

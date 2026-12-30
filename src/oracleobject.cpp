@@ -1070,11 +1070,10 @@ OCI_Coll* collBindQore(QoreOracleConnection * d, const QoreHashNode * h, Excepti
                   const QoreNumberNode* n = val.get<const QoreNumberNode>();
                   QoreString str;
                   n->getStringRepresentation(str);
-                  if (!OCI_ElemSetNumberFromString(&d->ocilib, e, str.getBuffer(), (int)str.size(), xsink)) {
-                     if (!*xsink)
-                        d->raiseMaskedException(xsink, "BIND-NTY-ERROR", "NUMBER: unable to assign an arbitrary-precision number value to element for collection '%s'", tname);
+                  if (QoreOracleConnection::stringToOciNumber(str.c_str(), *(OCINumber*)e->handle, xsink)) {
                      return 0;
                   }
+                  OCI_ElemSetNullIndicator(e, OCI_IND_NOTNULL);
                   break;
                }
                default:
@@ -1421,16 +1420,43 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                 break;
             }
 
-            case SQLT_NUM:
+            case SQLT_NUM: {
                 if (col->scale == -127 && col->prec > 0) {
                     double d = OCI_ElemGetDouble2(&conn->ocilib, e, xsink);
-                    if (*xsink)
+                    if (*xsink) {
                         return nullptr;
-                    // float
+                    }
+                    // FLOAT(p) in Oracle has scale == -127 && prec > 0
                     rv->setEntry(rv->size(), d, xsink);
                     break;
                 }
-                // else fall through to SQLT_INT
+                OCINumber* num = (OCINumber*)e->handle;
+                if (!num) {
+                    conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR",
+                        "Collection %s.%s failed to retrieve NUMERIC element %d",
+                        get_typinf_schema(obj), get_typinf_name(obj), i);
+                    return nullptr;
+                }
+                QoreString nstr(conn->ds.getQoreEncoding());
+                QoreOracleConnection::ociNumberToString(num, nstr);
+                QoreValue nv;
+                int nopt = conn->getNumberOption();
+                switch (nopt) {
+                    case OPT_NUM_OPTIMAL:
+                        nv = conn->getNumberOptimal(nstr.c_str());
+                        break;
+                    case OPT_NUM_STRING:
+                        nv = new QoreStringNode(nstr.c_str(), nstr.size(), conn->ds.getQoreEncoding());
+                        break;
+                    case OPT_NUM_NUMERIC:
+                        nv = new QoreNumberNode(nstr.c_str());
+                        break;
+                    default:
+                        assert(false);
+                }
+                rv->setEntry(rv->size(), nv, xsink);
+                break;
+            }
 
             case SQLT_INT: {
                 int64 i = OCI_ElemGetBigInt2(&conn->ocilib, e, xsink);
