@@ -229,7 +229,7 @@ ds.outputDisable();
 
 will print out:
 
-@code
+@code{.txt}
    RESULT: "foo
 111
 20130301151736
@@ -1592,9 +1592,8 @@ stmt.commit();
 
     <b>Example where the Auto Info goes from user code</b>
     @code{.py}
-Datasource dd(...);
-
-OracleSQLStatement stmt(dd, \getAutoInfo());
+# ds is an existing Datasource
+OracleSQLStatement stmt(ds, \getAutoInfo());
 stmt.prepare("select * from foo");
 while (stmt.next())
     process_row(stmt.fetchRow());

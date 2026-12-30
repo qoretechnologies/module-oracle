@@ -22,7 +22,7 @@
       \c ORA-21525 (attribute number or (collection element at index) %s violated
       its constraints) if the object contains numbers with size constraint. An example:
 
-    @code{.py}
+    @code{.sql}
     TYPE a_object AS OBJECT (
         my_num1 number(3), -- it will cause ORA-21525
         my_num2 number     -- it will work
@@ -37,6 +37,9 @@
                         placeholderOracleObject("test_object"));
 
     # there is an exception expected: OCI-21710 but following crash appears:
+    @endcode
+
+    @code{.txt}
     OCI-21500: internal error code, arguments: [kgepop: no error frame to pop to], [], [], [], [], [], [], []
     OCI-21710: argument is expecting a valid memory address of an object
     @endcode
@@ -55,7 +58,7 @@
       at all will be received. This bug does not apply for intermittent behaviors.
 
       In the case of 11.2.0.1 client pointing to 11.2.0.2 database, the following error may occur:
-      @code{.py}
+      @code{.txt}
 kpcerecv: incorrect iovec count=6210
 kpcest_err_handler: Max errors exceeded..Closing connection
       @endcode
@@ -73,7 +76,7 @@ kpcest_err_handler: Max errors exceeded..Closing connection
 
       <b>Workaround:</b> A workaround can be used in most cases to bypass the authentication phase, which is where the
       problem behavior occurs.  To do that, set the following event in the database:
-      @code{.py}
+      @code{.sql}
       alter system set events '10867 trace name context forever, level 1';
       @endcode
 
