@@ -99,7 +99,8 @@ DLLLOCAL QoreValue aq_dbg_notify_at_exit(const QoreListNode* args, RuntimeConfig
 DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS
 //! Qore::Oracle::dbg_set_changed_targets(int change): the destinations of a connection have changed after they were
-//! checked: 1: the last one is gone, 2: the first has another port, 0: no change; DEBUG builds only
+//! checked: 1: the last one is gone, 2: the first has another port; 3: the thread is cancelled before the check of the
+//! connected address; 0: no change; DEBUG builds only
 DLLLOCAL QoreValue ora_dbg_set_changed_targets(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 #endif
 //! Qore::Oracle::dbg_oci_check_status(int status, *string who): handles an OCI status as checkerr() does for the

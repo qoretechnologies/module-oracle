@@ -63,6 +63,7 @@ public class ConnectRedirectTest inherits QUnit::Test {
         addTestCase("an allowed host name in a denied range", \deniedRangeTest());
         addTestCase("two hosts of the connection gave the address of the redirect", \twoHostsTest());
         addTestCase("a sandboxed connection with failover is closed after the login", \failoverTest());
+        addTestCase("a cancellation during the check is not reported as a refusal", \checkCancelTest());
         set_return_value(main());
     }
 
@@ -225,6 +226,25 @@ public class ConnectRedirectTest inherits QUnit::Test {
         }
     }
 
+    #! a cancellation that ends the check is not a refusal; the debug hook cancels the thread right before the check
+    /** The check of nested sandboxes is a cancellation point.
+    */
+    checkCancelTest() {
+        if (!exists_function("dbg_set_changed_targets")) {
+            testSkip("the module is not a debug build");
+        }
+        string address = getAddress(listener_host, listener_port);
+        code allow = sub (SandboxManager sm) { sm.setNetworkDefaultPolicy(True); };
+        hash<auto> r = openWith(allow, address, True);
+        assertTrue(r.ok, r.desc ?? "");
+        assertTrue(exists lastLogin());
+        call_function("dbg_set_changed_targets", 3);
+        on_exit call_function("dbg_set_changed_targets", 0);
+        r = openWith(allow, address, True);
+        assertEq("THREAD-CANCELLED", r.err, r.desc ?? "");
+        assertRegex("check of the connected address", r.desc);
+    }
+
     #! the service can have failover turned on, which is known after the login; the debug hook stands for such a service
     failoverTest() {
         if (!exists_function("dbg_set_failover_enabled")) {
@@ -287,7 +307,9 @@ public class ConnectRedirectTest inherits QUnit::Test {
     }
 
     #! opens a connection to the addresses from a sandboxed Program with the network policy that the closure sets
-    private hash<auto> openWith(code set_policy, string addresses) {
+    /** if \a nested is set, from a Program with a sandbox of its own in that Program
+    */
+    private hash<auto> openWith(code set_policy, string addresses, *bool nested) {
         Program p(PO_NEW_STYLE);
         p.parse("hash<auto> sub try_open(hash<auto> conn) {
     try {
@@ -298,6 +320,26 @@ public class ConnectRedirectTest inherits QUnit::Test {
     } catch (hash<ExceptionInfo> ex) {
         return {\"err\": ex.err, \"desc\": ex.desc};
     }
+}
+
+# opens the connection in a Program with a sandbox of its own
+hash<auto> sub try_nested(hash<auto> conn) {
+    Program p(PO_NEW_STYLE);
+    p.parse(\"hash<auto> sub try_open(hash<auto> conn) {
+    try {
+        Datasource ds(conn);
+        ds.open();
+        ds.close();
+        return {'ok': True};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'err': ex.err, 'desc': ex.desc};
+    }
+}\", \"nested\");
+    SandboxManager sm();
+    sm.setNetworkDefaultPolicy(True);
+    sm.setRawDatasourcePolicy(True);
+    p.setSandboxManager(sm);
+    return p.callFunction(\"try_open\", conn);
 }", "sandboxed");
         SandboxManager sm();
         # nothing is allowed that the test does not allow
@@ -309,7 +351,7 @@ public class ConnectRedirectTest inherits QUnit::Test {
         sm.setRawDatasourcePolicy(True);
 %endif
         p.setSandboxManager(sm);
-        return p.callFunction("try_open", {
+        return p.callFunction(nested ? "try_nested" : "try_open", {
             "type": "oracle",
             "user": user,
             "pass": TestPass,

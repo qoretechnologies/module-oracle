@@ -149,20 +149,26 @@ public:
                     continue;
                 }
                 ExceptionSink check_xsink;
-                if (!isAllowed(**mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, &check_xsink)) {
-                    if (qore_dbi_msg_restricted()) {
+#ifdef DEBUG
+                // see dbg_set_changed_targets()
+                if (qore_oracle_targets::dbg_changed_targets == 3) {
+                    qore_cancel_thread(q_gettid(), "check of the connected address");
+                }
+#endif
+                bool allowed = isAllowed(**mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, &check_xsink);
+                if (!allowed || check_xsink) {
+                    if (check_xsink
+                            && QoreStringDataHelper(check_xsink.getExceptionErr()) != "NETWORK-ACCESS-DENIED") {
+                        // not a refusal: the end of the check (a cancellation, for example) is reported as it is
+                        xsink->assimilate(check_xsink);
+                    } else if (!check_xsink || qore_dbi_msg_restricted()) {
                         check_xsink.clear();
                         xsink->raiseException("NETWORK-ACCESS-DENIED",
                             "the oracle connection is denied by the sandbox");
                     } else {
-                        if (check_xsink) {
-                            check_xsink.appendLastDescription(" (the Oracle client was connected there, possibly by a "
-                                "redirect of the listener; the connection is refused before the login)");
-                            xsink->assimilate(check_xsink);
-                        } else {
-                            xsink->raiseException("NETWORK-ACCESS-DENIED",
-                                "the oracle connection is denied by the sandbox");
-                        }
+                        check_xsink.appendLastDescription(" (the Oracle client was connected there, possibly by a "
+                            "redirect of the listener; the connection is refused before the login)");
+                        xsink->assimilate(check_xsink);
                     }
                     return -1;
                 }
