@@ -150,7 +150,14 @@ class OracleReconnectSandboxTest inherits QUnit::Test {
         *hash<auto> row = admin.selectRow("SELECT serial# FROM v$session WHERE sid = %v", sid);
         assertTrue(exists row, sprintf("found session sid %d in v$session", sid));
         int serial = int(row."serial#");
-        admin.execRaw(sprintf("ALTER SYSTEM KILL SESSION '%d,%d' IMMEDIATE", sid, serial));
+        try {
+            admin.execRaw(sprintf("ALTER SYSTEM KILL SESSION '%d,%d' IMMEDIATE", sid, serial));
+        } catch (hash<ExceptionInfo> ex) {
+            # ORA-00031: session marked for kill: the session is killed when its current call ends
+            if (ex.desc !~ /ORA-00031/) {
+                rethrow;
+            }
+        }
         return serial;
     }
 
