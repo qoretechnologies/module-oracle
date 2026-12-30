@@ -58,7 +58,10 @@
       descriptor or EZConnect parameters, or the driver's \c "recv-timeout" option for a single connection) ends
       the call, with \c ORA-12609; the session cannot be used afterwards, and the driver connects again; note that a
       receive timeout also ends any statement that runs longer than it.  Setting
-      \c DISABLE_OOB=ON in the client's \c sqlnet.ora for such a path turns this case into in-band break.
+      \c DISABLE_OOB=ON in the client's \c sqlnet.ora for such a path turns this case into in-band break.  The same
+      receive-timeout requirement applies to an interrupted piecewise LOB write: after \c OCIBreak(), \c OCIReset()
+      waits for the server's reply, so without \c "recv-timeout" (or \c SQLNET.RECV_TIMEOUT) an interrupted LOB write
+      waits on a silent line.
 
     So that a blocked statement can always be cancelled (and an interface using it does not stay blocked when it
     is stopped), the database server must not set \c DISABLE_OOB=ON, and the network between the client and the
