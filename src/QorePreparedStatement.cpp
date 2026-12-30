@@ -2109,9 +2109,18 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         return -1;
     }
 
+    const bool is_commit = call.kind == OracleCommitKind::Commit;
+    if (qore_check_cancel(xsink, is_commit ? "committing Oracle transaction" : "executing Oracle statement")) {
+        return -1;
+    }
+
     int status = OCI_ERROR;
     bool cancelled = false;
-    {
+    if (is_commit) {
+        // Do not register QoreOracleCancelHelper around a SQL COMMIT statement: once sent,
+        // cancelling it with OCIBreak() leaves the transaction outcome unknown.
+        status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, iters, 0, 0, 0, OCI_DEFAULT | oci_flags);
+    } else {
         // Register cancel callback for interruptible execution
         QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
         cancelled = cancel_helper.checkCancel(xsink, "executing Oracle statement");

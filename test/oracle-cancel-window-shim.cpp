@@ -9,6 +9,7 @@
 //                "before": before registerCancelCallback() of the armed call
 //                "commit": inside OCITransCommit() before calling the real OCI function
 //                "bulk_finish": inside OCIDirPathFinish() before calling the real OCI function
+//                "sql_commit": inside OCIStmtExecute() before calling the real OCI function
 //   W_BREAK_FILE - optional path; created if OCIBreak() is called while W_ARM exists
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -77,6 +78,18 @@ extern "C" int OCIDirPathFinish(void* dpctx, void* errhp) {
         trigger_interrupt();
     }
     return real(dpctx, errhp);
+}
+
+extern "C" int OCIStmtExecute(void* svchp, void* stmtp, void* errhp, unsigned int iters, unsigned int rowoff,
+        const void* snap_in, void* snap_out, unsigned int mode_flags) {
+    using fn_t = int (*)(void*, void*, void*, unsigned int, unsigned int, const void*, void*, unsigned int);
+    static fn_t real = reinterpret_cast<fn_t>(dlsym(RTLD_NEXT, "OCIStmtExecute"));
+    const char* mode = getenv("W_MODE");
+    const char* arm = getenv("W_ARM");
+    if (!done && mode && arm && !strcmp(mode, "sql_commit") && !access(arm, F_OK)) {
+        trigger_interrupt();
+    }
+    return real(svchp, stmtp, errhp, iters, rowoff, snap_in, snap_out, mode_flags);
 }
 
 extern "C" int OCILobWrite2(void* a, void* b, void* c, void* d, void* e, unsigned char f, void* g,

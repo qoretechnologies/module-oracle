@@ -430,6 +430,14 @@ hash<auto> sub do_bulk_end(Datasource ds) {
         return {'cancelled': True, 'err': ex.err, 'desc': ex.desc, 'arg': ex.arg};
     }
 }
+hash<auto> sub do_sql_commit(Datasource ds) {
+    try {
+        ds.exec('commit');
+        return {'cancelled': False};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'cancelled': True, 'err': ex.err, 'desc': ex.desc, 'arg': ex.arg};
+    }
+}
 ", "oracle_commit_pre_cancel");
 
         SandboxManager sm();
@@ -475,6 +483,21 @@ hash<auto> sub do_bulk_end(Datasource ds) {
                 "observer sees 0 committed rows after pre-finish refusal");
             observer.rollback();
         }
+
+        # 3. SQL text COMMIT refused when interrupt is already pending
+        ds.exec("insert into " + tbl + " values (3)");
+        sm.requestInterrupt();
+        hash<auto> sres = p.callFunction("do_sql_commit", ds);
+        sm.clearInterrupt();
+
+        assertTrue(sres.cancelled, sprintf("pre-sql-commit interrupt cancelled commit (res=%y)", sres));
+        assertEq("PROGRAM-INTERRUPTED", sres.err, "pre-sql-commit interrupt raised PROGRAM-INTERRUPTED");
+        assertFalse(boolean(sres.arg.commit_outcome_unknown),
+            "pre-sql-commit refusal does not mark commit_outcome_unknown");
+        assertEq(0, observer.selectRow("select count(*) as c from " + tbl).c,
+            "observer sees 0 committed rows after pre-sql-commit refusal");
+        observer.rollback();
+        ds.rollback();
     }
 
     #! An interrupt arriving during commit() or direct-path finish must not cancel the in-flight commit
@@ -526,10 +549,12 @@ Program p(PO_NEW_STYLE | PO_REQUIRE_TYPES | PO_STRICT_ARGS);
 p.loadModule('oracle');
 p.parse('
 %modern
-string sub run_commit(Datasource ds, bool bulk) {
+string sub run_commit(Datasource ds, string mode) {
     try {
-        if (bulk) {
+        if (mode == \"bulk_finish\") {
             ds.bulkLoadEnd(True);
+        } else if (mode == \"sql_commit\") {
+            ds.exec(\"commit\");
         } else {
             ds.commit();
         }
@@ -567,7 +592,7 @@ background sub () {
             File a();
             a.open2(ENV.W_ARM, O_CREAT | O_WRONLY | O_TRUNC, 0600);
         }
-        q.push(p.callFunction('run_commit', ds, bulk));
+        q.push(p.callFunction('run_commit', ds, ENV.W_MODE));
     } catch (hash<ExceptionInfo> ex) {
         q.push('SETUP-FAIL: ' + ex.err + ': ' + ex.desc);
     }
@@ -612,7 +637,7 @@ printf(\"PASS:%s\\n\", ENV.W_MODE);
 ");
         }
 
-        foreach string mode in (("commit", "bulk_finish")) {
+        foreach string mode in (("commit", "bulk_finish", "sql_commit")) {
             string fifo = td.path + "/trig-" + mode + ".fifo";
             string ackFifo = td.path + "/ack-" + mode + ".fifo";
             string armFile = td.path + "/arm-" + mode;

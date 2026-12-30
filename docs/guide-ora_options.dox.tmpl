@@ -39,10 +39,10 @@
 
     When the thread running a statement is cancelled, or its %Program or sandbox is interrupted, the driver
     cancels the statement with \c OCIBreak(), and the call raises \c ORA-01013.  A pending interrupt is checked
-    before a commit (\c Datasource::commit(), @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", or
-    \c OCIDirPathFinish()) is sent; once sent, the commit is not cancelled with \c OCIBreak() so that it
-    completes and reports its outcome (rollbacks and direct-path aborts remain cancellable).  A \c COMMIT given
-    as SQL text, or a procedure or PL/SQL block that commits, can still be cancelled after it was sent and then
+    before a commit (\c Datasource::commit(), @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", a SQL
+    \c COMMIT statement, or \c OCIDirPathFinish()) is sent; once sent, the commit is not cancelled with
+    \c OCIBreak() so that it completes and reports its outcome (rollbacks and direct-path aborts remain
+    cancellable).  A procedure or PL/SQL block that commits can still be cancelled after it was sent and then
     carries \c commit_outcome_unknown (see @ref ora_commit_outcome).  What happens then depends on Oracle Net's
     break mode and on the network between the client and the server:
     - <b>out-of-band break</b> (Oracle's default, when the client and the server both support it): the break is
