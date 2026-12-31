@@ -25,6 +25,7 @@ class OracleFailedBindTest inherits QUnit::Test {
         addTestCase("a bind() that fails before the values are set is not executed after bindPlaceholders()",
             \bindBeforeValuesTest());
         addTestCase("values bound again by bindPlaceholders()", \rebindTest());
+        addTestCase("an in/out placeholder bound again has only its new value", \inOutRebindTest());
         set_return_value(main());
     }
 
@@ -183,5 +184,30 @@ class OracleFailedBindTest inherits QUnit::Test {
             assertEq("5000-9999999999", stmt.getOutput().r, sprintf("execution %d", i + 1));
             stmt.bindPlaceholders(Type::String);
         }
+    }
+
+    private inOutRebindTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+
+        string proc = sprintf("P_INOUT_%d", getpid());
+        ds.exec("create or replace procedure " + proc + " (s in out varchar2) is begin s := s || 'x'; end;");
+        on_exit {
+            Datasource admin(ENV.QORE_DB_CONNSTR_ORACLE);
+            admin.exec("drop procedure " + proc);
+            admin.commit();
+        }
+        stmt.prepare("begin " + proc + "(:r); end;");
+        stmt.bindPlaceholders({"type": "string", "value": "a"});
+        stmt.exec();
+        assertEq("ax", stmt.getOutput().r, "first value");
+        stmt.bindPlaceholders({"type": "string", "value": "b"});
+        stmt.exec();
+        assertEq("bx", stmt.getOutput().r, "second value");
+        stmt.bindPlaceholders({"type": "string"});
+        stmt.exec();
+        assertEq("x", stmt.getOutput().r, "no value");
     }
 }

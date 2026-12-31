@@ -98,6 +98,11 @@ static sb4 ora_dynamic_bind_placeholder_callback(void* ictxp, OCIBind* bindp, ub
 int OraBindNode::setPlaceholder(QoreValue v, ExceptionSink* xsink) {
     //printd(5, "OraBindNode::setPlaceholder() this: %p v: (%s)\n", this, v.getTypeName());
     resetPlaceholder(xsink, false);
+    // the input value of the former bind is released: a placeholder bound without a value has none
+    if (value) {
+        value.discard(xsink);
+        value = QoreValue();
+    }
 
     assert(!array);
 
