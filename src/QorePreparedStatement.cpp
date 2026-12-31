@@ -2357,23 +2357,35 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
     } else if (data.isType("hash")) {
         dtype = SQLT_RSET;
 
-        // allocate statement handle for result list
-        if (conn->handleAlloc(&buf.ptr, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
+        // allocate statement handle for result list; the handle is taken only after a good allocation, and a
+        // failed allocation or bind can find the connection lost, which can delete the node: nothing of the node
+        // is touched after an error
+        buf.ptr = nullptr;
+        void* rset = nullptr;
+        if (conn->handleAlloc(&rset, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
             xsink)) {
-            buf.ptr = nullptr;
-        } else {
-            stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind);
+            return;
+        }
+        buf.ptr = rset;
+        if (stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind)) {
+            return;
         }
     } else if (data.isType("resultset")) {
         dtype = SQLT_RSET;
 
-        // allocate statement handle for result list
-        if (conn->handleAlloc(&buf.ptr, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
+        // allocate statement handle for result list; the handle is taken only after a good allocation, and a
+        // failed allocation or bind can find the connection lost, which can delete the node: nothing of the node
+        // is touched after an error
+        buf.ptr = nullptr;
+        void* rset = nullptr;
+        if (conn->handleAlloc(&rset, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
             xsink)) {
-            buf.ptr = nullptr;
-        } else {
-            stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind);
-            alt_output = true;
+            return;
+        }
+        buf.ptr = rset;
+        alt_output = true;
+        if (stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind)) {
+            return;
         }
     } else if (data.isType(ORACLE_OBJECT)) {
         subdtype = SQLT_NTY_OBJECT;
