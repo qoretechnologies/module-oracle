@@ -309,12 +309,28 @@ void OraColumnValue::freeObject(ExceptionSink* xsink) {
         if (buf.oraObj) {
             OCI_ObjectFree2(&conn->ocilib, buf.oraObj, xsink);
             buf.oraObj = nullptr;
+            conn->objectFreed(obj_generation);
         }
     } else {
         //printd(5, "OraColumnValue::freeObject() freed COLLECTION: %p\n", buf.oraColl);
         if (buf.oraColl) {
             OCI_CollFree2(&conn->ocilib, buf.oraColl, xsink);
             buf.oraColl = nullptr;
+            conn->objectFreed(obj_generation);
         }
+    }
+}
+
+void OraColumnValue::setObject(OCI_Object* obj) {
+    buf.oraObj = obj;
+    if (obj) {
+        obj_generation = stmt.getData()->objectCreated();
+    }
+}
+
+void OraColumnValue::setColl(OCI_Coll* coll) {
+    buf.oraColl = coll;
+    if (coll) {
+        obj_generation = stmt.getData()->objectCreated();
     }
 }

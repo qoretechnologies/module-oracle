@@ -34,6 +34,13 @@
 
 #include "ocilib_internal.h"
 
+/* the size of a buffer that holds the largest message of the Oracle client */
+#ifdef OCI_ERROR_MAXMSG_SIZE2
+#define OCI_LOB_ERROR_MSG_SIZE OCI_ERROR_MAXMSG_SIZE2
+#else
+#define OCI_LOB_ERROR_MSG_SIZE 3072
+#endif
+
 /* ************************************************************************ *
  *                             PRIVATE FUNCTIONS
  * ************************************************************************ */
@@ -192,7 +199,8 @@ boolean OCI_API OCI_LobFree(OCI_Library *pOCILib, OCI_Lob *lob, ExceptionSink* x
         if (res == FALSE)
         {
             sb4 code = 0;
-            text buf[16];
+            /* the buffer holds the whole message, so that the code is surely returned */
+            text buf[OCI_LOB_ERROR_MSG_SIZE];
             OCIErrorGet(lob->con->err, 1, NULL, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
             if (code == 12609)
             {

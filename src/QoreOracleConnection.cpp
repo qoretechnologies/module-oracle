@@ -528,8 +528,15 @@ QoreOracleConnection::~QoreOracleConnection() {
       logoff();
 
    if (ocilib_cn) {
-      if (ocilib_cn->tinfs)
+      // every statement and its values are freed before the connection
+      assert(!current_objects);
+      assert(!retired_objects);
+      closeRetiredTypeDescriptions();
+      if (ocilib_cn->tinfs) {
+         // the cache is not retired when the session was abandoned or detached before (see logoff())
+         OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
          OCI_ListFree(&ocilib, ocilib_cn->tinfs);
+      }
 
       OCI_FREE(ocilib_cn->fmt_num);
 
@@ -565,9 +572,36 @@ QoreOracleConnection::~QoreOracleConnection() {
    }
 }
 
-void QoreOracleConnection::clearCache() {
-   OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
-   OCI_ListClear(&ocilib, ocilib_cn->tinfs);
+void QoreOracleConnection::retireTypeDescriptions() {
+    OCI_List* list = ocilib_cn->tinfs;
+    {
+        AutoLocker al(list->mutex);
+        retired_types.reserve(retired_types.size() + list->count);
+        // the items of the list are freed; the descriptions are kept until no object can use them
+        OCI_Item* item = list->head;
+        while (item) {
+            OCI_Item* next = item->next;
+            retired_types.push_back(static_cast<OCI_TypeInfo*>(item->data));
+            OCI_MemFree(item);
+            item = next;
+        }
+        list->head = nullptr;
+        list->count = 0;
+    }
+    retired_objects += current_objects;
+    current_objects = 0;
+    ++type_generation;
+    if (!retired_objects && !call_depth) {
+        closeRetiredTypeDescriptions();
+    }
+}
+
+void QoreOracleConnection::closeRetiredTypeDescriptions() {
+    for (OCI_TypeInfo* i : retired_types) {
+        OCI_TypeInfoClose(i);
+        OCI_MemFree(i);
+    }
+    retired_types.clear();
 }
 
 void QoreOracleConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {
@@ -950,7 +984,7 @@ void QoreOracleConnection::freeTemporaryLob(OCILobLocator* loc) {
         return;
     }
     sb4 code = 0;
-    text buf[512];
+    text buf[QORE_OCI_ERROR_MSG_SIZE];
     OCIErrorGet(errhp, 1, nullptr, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
     if (code == 12609) {
         detachOutOfStepSession();

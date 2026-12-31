@@ -287,6 +287,18 @@ public:
     //! true while logon() runs: an error then is the logon's own, never a connection lost by a call
     bool in_logon = false;
 
+    //! the generation of the type descriptions in the cache; it changes when they are retired
+    unsigned type_generation = 0;
+    //! the objects and collections held by values of statements that use the descriptions in the cache
+    size_t current_objects = 0;
+    //! the objects and collections held by values of statements that use retired descriptions
+    size_t retired_objects = 0;
+    //! the type descriptions of earlier sessions (see retireTypeDescriptions())
+    std::vector<OCI_TypeInfo*> retired_types;
+
+    //! closes and frees the retired type descriptions
+    DLLLOCAL void closeRetiredTypeDescriptions();
+
 private:
     //! the connection's values (user name, password, database) that are masked in messages; see redact()
     qore_oracle_redact::secret_list_t secrets;
@@ -534,7 +546,7 @@ public:
         }
 
         if (ocilib_cn) {
-            clearCache();
+            retireTypeDescriptions();
         }
         OCISessionEnd(svchp, errhp, usrhp, OCI_DEFAULT);
         OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
@@ -547,7 +559,7 @@ public:
     DLLLOCAL void abandonSession() {
         assert(svchp);
         if (ocilib_cn)
-            clearCache();
+            retireTypeDescriptions();
         // the server can have been detached already (detachOutOfStepSession())
         if (server_attached) {
             OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
@@ -555,8 +567,39 @@ public:
         }
     }
 
-    // clear cached objects
-    DLLLOCAL void clearCache();
+    //! retires the type descriptions of the session, which a new session describes again
+    /** An object or a collection of the session that is held when the session ends (ex: by the statement of the
+        call that ended it) uses its type description until it is freed: the descriptions are closed when no object
+        of an earlier session is left and no call is in progress, and at the latest in the destructor.
+    */
+    DLLLOCAL void retireTypeDescriptions();
+
+    //! counts an object or a collection that is held by a value of a statement; returns its session generation
+    DLLLOCAL unsigned objectCreated() {
+        ++current_objects;
+        return type_generation;
+    }
+
+    //! counts an object or a collection of the given session generation that was freed
+    DLLLOCAL void objectFreed(unsigned generation) {
+        if (generation == type_generation) {
+            assert(current_objects);
+            --current_objects;
+            return;
+        }
+        assert(retired_objects);
+        if (!--retired_objects && !call_depth) {
+            closeRetiredTypeDescriptions();
+        }
+    }
+
+    //! closes the retired type descriptions when no object of an earlier session is left (no call is in progress)
+    DLLLOCAL void callEnded() {
+        assert(!call_depth);
+        if (!retired_objects && !retired_types.empty()) {
+            closeRetiredTypeDescriptions();
+        }
+    }
 
     DLLLOCAL int commit(ExceptionSink* xsink);
     DLLLOCAL int rollback(ExceptionSink* xsink);
@@ -1212,10 +1255,13 @@ public:
 
     DLLLOCAL ~QoreOracleCallGuard() {
         assert(conn->call_depth > 0);
-        if (!--conn->call_depth && conn->abort_pending) {
-            conn->abort_pending = false;
-            // deletes the connection
-            ds->connectionAborted(xsink);
+        if (!--conn->call_depth) {
+            conn->callEnded();
+            if (conn->abort_pending) {
+                conn->abort_pending = false;
+                // deletes the connection
+                ds->connectionAborted(xsink);
+            }
         }
     }
 

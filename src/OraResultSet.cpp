@@ -310,7 +310,7 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                 if (!info) {
                    return -1;
                 }
-                w->buf.oraObj = objPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink);
+                w->setObject(objPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink));
                 if (*xsink) {
                    return -1;
                 }
@@ -329,7 +329,7 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                 if (!info) {
                    return -1;
                 }
-                w->buf.oraColl = collPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink);
+                w->setColl(collPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink));
                 if (*xsink) {
                    return -1;
                 }

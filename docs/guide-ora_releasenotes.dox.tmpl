@@ -9,6 +9,8 @@
       new session before it is bound or executed, and @ref Qore::SQL::SQLStatement::affectedRows()
       "SQLStatement::affectedRows()" of a statement whose handle was freed with a lost connection raises
       \c DBI:ORACLE:OUTPUT-ERROR (see @ref ora_lost_connection_handling)
+    - the type descriptions of a session that ended with a lost connection or \c ORA-12609 are kept until no object
+      or collection of the session is left, and a new session describes its types again
     - Input arrays of binary values up to 4000 bytes per value now bind directly as RAW without temporary BLOBs.
       Empty binaries and empty strings in input arrays now bind as SQL NULL instead of raising ORA-24801.
       Use <tt>EMPTY_BLOB()</tt> in SQL to store an empty BLOB that is not NULL.

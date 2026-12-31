@@ -2062,7 +2062,7 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             //printd(5, "binding hash as an oracle object\n");
             subdtype = SQLT_NTY_OBJECT;
             dtype = SQLT_NTY;
-            buf.oraObj = objBindQore(conn, h, xsink);
+            setObject(objBindQore(conn, h, xsink));
             if (*xsink || !buf.oraObj)
                 return;
 
@@ -2077,7 +2077,7 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             //printd(5, "binding list as an oracle collection\n");
             subdtype = SQLT_NTY_COLLECTION;
             dtype = SQLT_NTY;
-            buf.oraColl = collBindQore(conn, h, xsink);
+            setColl(collBindQore(conn, h, xsink));
             if (*xsink || !buf.oraColl)
                 return;
 
@@ -2337,13 +2337,13 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         switch (value.getType()) {
             case NT_STRING: {
                 QoreStringValueHelper str(value);
-                buf.oraObj = objPlaceholderQore(conn, str->c_str(), xsink); // IN
+                setObject(objPlaceholderQore(conn, str->c_str(), xsink)); // IN
                 break;
             }
             case NT_HASH: {
                 const QoreHashNode* h = value.get<QoreHashNode>();
                 if (h->existsKey("^values^"))
-                    buf.oraObj = objBindQore(conn, h, xsink); // IN/OUT
+                    setObject(objBindQore(conn, h, xsink)); // IN/OUT
                 else
                     xsink->raiseException("BIND-ERROR", "Unable to bind hash as Object without key '^values^'");
                 break;
@@ -2374,13 +2374,13 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         switch (value.getType()) {
             case NT_STRING: {
                 QoreStringValueHelper str(value);
-                buf.oraColl = collPlaceholderQore(conn, str->c_str(), xsink); // IN
+                setColl(collPlaceholderQore(conn, str->c_str(), xsink)); // IN
                 break;
             }
             case NT_HASH: {
                 const QoreHashNode* h = value.get<QoreHashNode>();
                 if (h->existsKey("^values^"))
-                    buf.oraColl = collBindQore(conn, h, xsink); // IN/OUT
+                    setColl(collBindQore(conn, h, xsink)); // IN/OUT
                 else
                     xsink->raiseException("BIND-ERROR", "Unable to bind hash as Collection without key "
                         "'^values^'");
