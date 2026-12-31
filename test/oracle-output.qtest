@@ -1,0 +1,207 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+#
+# output values can be read more than once, and only after a successful execution
+#
+# needs QORE_DB_CONNSTR_ORACLE
+
+%requires QUnit
+%requires oracle
+%exec-class OracleOutputTest
+
+class OracleOutputTest inherits QUnit::Test {
+    private {
+        const NotReady = "only after a successful execution";
+    }
+
+    constructor() : QUnit::Test("Oracle output values", "1.0", \ARGV) {
+        addTestCase("no output after a failed bindPlaceholders()", \failedPlaceholdersTest());
+        addTestCase("no output after a failed bindValues()", \failedValuesTest());
+        addTestCase("no output after a bind without an execution", \bindWithoutExecTest());
+        addTestCase("output values read twice and after an execution without a bind", \typesTest());
+        addTestCase("result set output read twice and after an execution without a bind", \resultSetTest());
+        addTestCase("execArgs() and getOutput() for two blocks", \execArgsTest());
+        addTestCase("array bind with returning", \returningTest());
+        set_return_value(main());
+    }
+
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_ORACLE;
+        if (!target) {
+            testSkip("Oracle test database required");
+        }
+        return new Datasource(target);
+    }
+
+    private failedPlaceholdersTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := 'a' || %v; end;");
+        stmt.bindPlaceholders(Type::String);
+        stmt.bindValues("b");
+        stmt.exec();
+        assertEq("ab", stmt.getOutput().r);
+        assertThrows("BIND-ERROR", \stmt.bindPlaceholders(), {"type": 1});
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutput());
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutputRows());
+        stmt.bindPlaceholders(Type::String);
+        stmt.exec();
+        assertEq("ab", stmt.getOutput().r, "bound again");
+    }
+
+    private failedValuesTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := 'a' || %v; end;");
+        stmt.bindPlaceholders(Type::String);
+        stmt.bindValues("b");
+        stmt.exec();
+        assertEq("ab", stmt.getOutput().r);
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.bindValues(), (new Mutex(),));
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutput());
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutputRows());
+        stmt.bindValues("c");
+        stmt.exec();
+        assertEq("ac", stmt.getOutput().r, "bound again");
+    }
+
+    private bindWithoutExecTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := 'a' || %v; :c := to_clob(%v); end;");
+        stmt.bindPlaceholders(Type::String, "clob");
+        stmt.bindValues("b", "x");
+        stmt.exec();
+        assertEq({"r": "ab", "c": "x"}, stmt.getOutput());
+        stmt.bindPlaceholders(Type::String, "clob");
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutput());
+        stmt.exec();
+        assertEq({"r": "ab", "c": "x"}, stmt.getOutput());
+        stmt.bindValues("c", "y");
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutputRows());
+        stmt.bind(Type::String, "d", "clob", "z");
+        assertThrows("DBI:ORACLE:OUTPUT-ERROR", NotReady, \stmt.getOutput());
+        stmt.exec();
+        assertEq({"r": "ad", "c": "z"}, stmt.getOutput());
+    }
+
+    private checkType(Datasource ds, string expr, auto ph, auto v1, auto r1, auto v2, auto r2) {
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := " + expr + "; end;");
+        stmt.bindPlaceholders(ph);
+        stmt.bindValues(v1);
+        stmt.exec();
+        string label = sprintf("%y", ph);
+        assertEq(r1, stmt.getOutput().r, label + " first read");
+        assertEq(r1, stmt.getOutput().r, label + " second read");
+        assertEq(r1, stmt.getOutputRows().r, label + " rows read");
+        stmt.exec();
+        assertEq(r1, stmt.getOutput().r, label + " executed again");
+        assertEq(r1, stmt.getOutput().r, label + " executed again, second read");
+        stmt.bindValues(v2);
+        stmt.exec();
+        assertEq(r2, stmt.getOutput().r, label + " new value");
+        assertEq(r2, stmt.getOutput().r, label + " new value, second read");
+    }
+
+    private typesTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        checkType(ds, "%v || 'x'", Type::String, "a", "ax", "b", "bx");
+        checkType(ds, "to_clob(%v) || 'x'", "clob", "a", "ax", strmul("b", 5000), strmul("b", 5000) + "x");
+        checkType(ds, "utl_raw.concat(%v, hextoraw('FF'))", Type::Binary, <01>, <01ff>, <02>, <02ff>);
+        checkType(ds, "to_blob(utl_raw.concat(%v, hextoraw('FF')))", "blob", <03>, <03ff>, <04>, <04ff>);
+        checkType(ds, "%v + 1", Type::Int, 1, 2, 10, 11);
+        # the default number option gives an integer for an integral value
+        checkType(ds, "%v * 2", Type::Number, 1.5n, 3, 2.25n, 4.5n);
+        checkType(ds, "%v + 1", Type::Float, 1.5, 2.5, 2.0, 3.0);
+        checkType(ds, "%v + 1", Type::Date, 2026-12-30T10:00:00, 2026-12-31T10:00:00, 2026-01-01T00:00:00,
+            2026-01-02T00:00:00);
+    }
+
+    private resultSetTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin open :r for select %v v from dual; end;");
+        stmt.bindPlaceholders(Type::Hash);
+        stmt.bindValues(1);
+        stmt.exec();
+        hash<auto> r1 = stmt.getOutput();
+        assertEq({"v": (1,)}, r1.r, "first read");
+        assertEq(r1, stmt.getOutput(), "second read");
+        stmt.exec();
+        assertEq({"v": (1,)}, stmt.getOutput().r, "executed again");
+        assertEq({"v": (1,)}, stmt.getOutput().r, "executed again, second read");
+        stmt.bindValues(2);
+        stmt.exec();
+        assertEq({"v": (2,)}, stmt.getOutput().r, "new value");
+
+        # a result set given as a statement
+        stmt.close();
+        stmt.prepare("begin open :r for select %v v from dual; end;");
+        stmt.bindPlaceholders("resultset");
+        stmt.bindValues(3);
+        stmt.exec();
+        SQLStatement rs = stmt.getOutput().r;
+        assertEq(rs, stmt.getOutput().r, "the same statement");
+        assertEq(({"v": 3},), rs.fetchRows());
+        stmt.exec();
+        SQLStatement rs2 = stmt.getOutput().r;
+        assertEq(({"v": 3},), rs2.fetchRows(), "executed again");
+    }
+
+    private execArgsTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := %v || 'x'; :n := %v + 1; end;");
+        stmt.execArgs((Type::String, "a", Type::Int, 1));
+        assertEq({"r": "ax", "n": 2}, stmt.getOutput());
+        assertEq({"r": "ax", "n": 2}, stmt.getOutput());
+        stmt.execArgs((Type::String, "b", Type::Int, 2));
+        assertEq({"r": "bx", "n": 3}, stmt.getOutput());
+        assertEq({"r": "bx", "n": 3}, stmt.getOutput());
+
+        SQLStatement stmt2(ds);
+        on_exit stmt2.close();
+        stmt2.prepare("begin :r := %v || 'y'; end;");
+        stmt2.execArgs((Type::String, "c"));
+        assertEq("cy", stmt2.getOutput().r);
+        assertEq({"r": "bx", "n": 3}, stmt.getOutput(), "the first block");
+    }
+
+    private returningTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string table = sprintf("QORE_OUT_RET_%d", getpid());
+        ds.exec("create table " + table + " (id number generated always as identity, a varchar2(20))");
+        on_exit {
+            ds.rollback();
+            ds.exec("drop table " + table + " purge");
+        }
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("insert into " + table + " (a) values (%v) returning id, a into :id, :a");
+        stmt.execArgs((("a", "b", "c"), Type::Int, Type::String));
+        hash<auto> h = stmt.getOutput();
+        assertEq(("a", "b", "c"), h.a);
+        assertEq(3, h.id.size());
+        assertEq(h, stmt.getOutput(), "second read");
+        stmt.execArgs((("d", "e"), Type::Int, Type::String));
+        hash<auto> h2 = stmt.getOutput();
+        assertEq(("d", "e"), h2.a);
+        assertEq(2, h2.id.size());
+        assertEq(h2, stmt.getOutput(), "second read of the second block");
+        assertEq(5, ds.selectRow("select count(1) c from " + table).c);
+    }
+}

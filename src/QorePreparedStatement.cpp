@@ -184,6 +184,7 @@ void OraBindNode::clearPlaceholder(ExceptionSink* xsink) {
 }
 
 void OraBindNode::freeBind(ExceptionSink* xsink) {
+    clearOutput(xsink);
     if (isValue()) {
         resetValue(xsink);
         return;
@@ -208,6 +209,7 @@ int OraBindNode::set(QoreValue v, ExceptionSink* xsink) {
 }
 
 void OraBindNode::clear(ExceptionSink* xsink, bool free_name) {
+    clearOutput(xsink);
     if (isValue()) {
         resetValue(xsink);
     } else {
@@ -216,6 +218,7 @@ void OraBindNode::clear(ExceptionSink* xsink, bool free_name) {
 }
 
 void OraBindNode::reset(ExceptionSink* xsink, bool free_name) {
+    clearOutput(xsink);
     if (value) {
         value.discard(xsink);
         value = QoreValue();
@@ -257,8 +260,8 @@ void OraBindNode::bind(int pos, ExceptionSink* xsink) {
 
     // a placeholder whose last bind failed has no type
     if (!data.ph_type) {
-        xsink->raiseException("BIND-ERROR", "position %d: placeholder '%s' has no type, as its last bind failed; bind "
-            "the placeholders again", pos, data.ph_name ? data.ph_name : "<unknown>");
+        xsink->raiseException("BIND-ERROR", "position %d: placeholder '%s' has no type: bind the placeholders first",
+            pos, data.ph_name ? data.ph_name : "<unknown>");
         return;
     }
 
@@ -2132,7 +2135,7 @@ void OraBindNode::bindBinaryPlaceholder(int pos, ExceptionSink* xsink) {
         ind = -1;
     }
 
-    stmt.bindByPos(bndp, pos, buf.ptr, (sb4)alloc, SQLT_LVB, xsink, &ind);
+    stmt.bindByPos(bndp, pos, buf.ptr, (sb4)(alloc > 0x7fffffff ? 0x7fffffff : alloc), SQLT_LVB, xsink, &ind);
 }
 
 void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
@@ -2450,15 +2453,28 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
 
 QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
     //printd(5, "AbstractQoreNode* OraBindNode::getValue() %d\n", indicator);
+    // a value that is read again is the value read first (the statement handle of a result set is taken by the
+    // first read)
+    if (output_read) {
+        return output.refSelf();
+    }
+
+    ValueHolder rv(xsink);
     if (array) {
-        return buf.arraybind->getOutputValue(xsink, *this, true);
+        rv = buf.arraybind->getOutputValue(xsink, *this, true);
+    } else if (indicator != 0) {
+        rv = null();
+    } else {
+        // the value is copied: the buffers stay bound for the next execution
+        rv = OraColumnValue::getValue(xsink, horizontal, false);
+    }
+    if (*xsink) {
+        return QoreValue();
     }
 
-    if (indicator != 0) {
-        return null();
-    }
-
-    return OraColumnValue::getValue(xsink, horizontal, true);
+    output = rv->refSelf();
+    output_read = true;
+    return rv.release();
 }
 
 int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oci_flags) {
@@ -2479,6 +2495,23 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         xsink->raiseException("BIND-ERROR", "%s: the last bind of the statement failed; it is not executed until it "
             "is bound again", who);
         return -1;
+    }
+
+    // the output values of the execution before are released; a result set placeholder whose statement handle was
+    // taken gets a new one
+    output_ready = false;
+    {
+        int pos = 1;
+        for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i, ++pos) {
+            (*i)->clearOutput(xsink);
+            if (!*xsink && (*i)->needsHandle()) {
+                (*i)->bind(pos, xsink);
+            }
+            if (*xsink) {
+                placeholders_bind_failed = true;
+                return -1;
+            }
+        }
     }
 
     // Check for interrupt before query execution
@@ -2540,6 +2573,9 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         return -1;
     }
 
+    if (!(oci_flags & OCI_DESCRIBE_ONLY)) {
+        output_ready = true;
+    }
     return 0;
 }
 
@@ -2709,6 +2745,7 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
 }
 
 int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
     // the statement is not executed until all nodes are set and bound
     values_bind_failed = true;
     placeholders_bind_failed = true;
@@ -2734,6 +2771,7 @@ int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) 
 }
 
 int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
     // the statement is not executed until all nodes of this kind are set and bound
     placeholders_bind_failed = true;
     unsigned arg_offset = 0;
@@ -2758,6 +2796,7 @@ int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionS
 }
 
 int QorePreparedStatement::bindValues(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
     // the statement is not executed until all nodes of this kind are set and bound
     values_bind_failed = true;
     unsigned arg_offset = 0;
@@ -2921,6 +2960,12 @@ void QorePreparedStatement::parseQuery(const QoreListNode* args, ExceptionSink* 
 }
 
 QoreHashNode* QorePreparedStatement::getOutputHash(bool rows, ExceptionSink* xsink) {
+    if (!output_ready) {
+        xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "output values can be read only after a successful "
+            "execution since the last bind");
+        return nullptr;
+    }
+
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
 
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {

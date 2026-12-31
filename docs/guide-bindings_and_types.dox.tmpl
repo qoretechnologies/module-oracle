@@ -57,6 +57,16 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
     failed bind can have replaced some of its values.  Values and placeholders are bound again separately: the kind
     whose bind failed has to be bound again (\c SQLStatement::bind() binds both).
 
+    @section ora_output_values Output Values
+
+    The output values of a prepared statement (\c SQLStatement::getOutput() and \c SQLStatement::getOutputRows())
+    can be read only after a successful execution since the last bind; otherwise a \c DBI:ORACLE:OUTPUT-ERROR
+    exception is raised.  They can be read more than once: each read after an execution gives the same values,
+    including the same result set of a \c "hash" or \c "resultset" placeholder.
+
+    An in/out placeholder that is executed again without a new bind sends the output value of the execution before as
+    its input value (ex: \c NULL, if the execution before gave it no value).
+
     @section timezone Time Zone Support
 
     The driver now sets the server's time zone rules when the connection is established; this is taken from the

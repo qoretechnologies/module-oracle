@@ -220,6 +220,12 @@ public:
     sb2 indicator = 0;
     dvoid* pIndicator;
 
+    //! the output value read since the last execution (output values are read by copying them, except the statement
+    //! handle of a result set, so a value read again must be this value)
+    QoreValue output;
+    //! true if \a output holds the output value read since the last execution
+    bool output_read = false;
+
     // for value nodes
     DLLLOCAL OraBindNode(QoreOracleStatement& stmt, QoreValue v) :
         OraColumnValue(stmt),
@@ -236,6 +242,7 @@ public:
 
     DLLLOCAL ~OraBindNode() {
         assert(!value);
+        assert(!output_read);
     }
 
 #ifdef DEBUG
@@ -260,7 +267,22 @@ public:
 
     DLLLOCAL void bind(int pos, ExceptionSink* xsink);
 
+    //! returns the output value of the placeholder; a value that is read again is the same value
     DLLLOCAL QoreValue getValue(bool horizontal, ExceptionSink* xsink);
+
+    //! releases the output value that was read since the last execution
+    DLLLOCAL void clearOutput(ExceptionSink* xsink) {
+        if (output_read) {
+            output.discard(xsink);
+            output = QoreValue();
+            output_read = false;
+        }
+    }
+
+    //! returns true if the node is a result set placeholder whose statement handle was taken by a read output value
+    DLLLOCAL bool needsHandle() const {
+        return !array && dtype == SQLT_RSET && !buf.ptr && isPlaceholder();
+    }
 
     DLLLOCAL int setupDateDescriptor(ExceptionSink* xsink);
 
@@ -289,6 +311,9 @@ protected:
     bool placeholders_bind_failed = false;
 
     //! returns true if the statement is not executed until it is bound again
+    //! true if the output values can be read: set by a successful execution, cleared by each bind and execution
+    bool output_ready = false;
+
     DLLLOCAL bool bindFailed() const {
         return values_bind_failed || placeholders_bind_failed;
     }

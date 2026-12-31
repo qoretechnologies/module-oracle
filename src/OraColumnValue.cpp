@@ -67,16 +67,19 @@ void OraColumnValue::del(ExceptionSink *xsink) {
         case SQLT_BLOB:
             if (buf.ptr)
                 OCIDescriptorFree(buf.ptr, OCI_DTYPE_LOB);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_RDD:
             if (buf.ptr)
                 OCIDescriptorFree(buf.ptr, OCI_DTYPE_ROWID);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_RSET:
             if (buf.ptr)
                 OCIHandleFree(buf.ptr, OCI_HTYPE_STMT);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_TIMESTAMP:
@@ -87,16 +90,19 @@ void OraColumnValue::del(ExceptionSink *xsink) {
                 //printd(5, "OraColumnValue::del() this=%p freeing TIMESTAMP descriptor %p\n", this, buf.odt);
                 OCIDescriptorFree(buf.odt, QORE_DTYPE_TIMESTAMP);
             }
+            buf.odt = nullptr;
             break;
 
         case SQLT_INTERVAL_YM:
             if (buf.oi)
                 OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_YM);
+            buf.oi = nullptr;
             break;
 
         case SQLT_INTERVAL_DS:
             if (buf.oi)
                 OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_DS);
+            buf.oi = nullptr;
             break;
 
         case SQLT_BIN:
@@ -111,6 +117,7 @@ void OraColumnValue::del(ExceptionSink *xsink) {
         case SQLT_LNG:
             if (buf.lng)
                 delete buf.lng;
+            buf.lng = nullptr;
             break;
 
         case SQLT_NTY:
@@ -122,6 +129,7 @@ void OraColumnValue::del(ExceptionSink *xsink) {
                 //printd(5, "freeing pointer with free(%p)\n", buf.ptr);
                 free(buf.ptr);
             }
+            buf.ptr = nullptr;
             break;
     }
 }
