@@ -13,6 +13,10 @@ class OraclePlaceholderBinaryTest inherits QUnit::Test {
     constructor() : QUnit::Test("Oracle in/out binary placeholders", "1.0", \ARGV) {
         addTestCase("an in/out binary placeholder with a value", \binaryTest());
         addTestCase("an in/out BLOB placeholder with a value", \blobTest());
+        addTestCase("an output longer than the input value", \longOutputTest());
+        addTestCase("empty and NULL input values", \emptyTest());
+        addTestCase("input values of different sizes", \sizeTest());
+        addTestCase("a value bound again after a NULL output", \nullOutputTest());
         set_return_value(main());
     }
 
@@ -47,9 +51,10 @@ class OraclePlaceholderBinaryTest inherits QUnit::Test {
         stmt.bindPlaceholders({"type": "binary", "value": <0102>});
         stmt.exec();
         assertEq(<0102ff>, stmt.getOutput().v, "binary value");
-        stmt.bindPlaceholders({"type": "binary", "value": "AB"});
+        # the bytes of a string are bound as they are
+        stmt.bindPlaceholders({"type": "binary", "value": "AB\u00e9"});
         stmt.exec();
-        assertEq(<4142ff>, stmt.getOutput().v, "string value");
+        assertEq(binary("AB\u00e9") + <ff>, stmt.getOutput().v, "string value");
         assertEq(<0304ff>, ds.exec("begin " + proc + "(:v); end;", {"type": "binary", "value": <0304>}).v,
             "Datasource::exec()");
     }
@@ -60,5 +65,74 @@ class OraclePlaceholderBinaryTest inherits QUnit::Test {
         string proc = makeProc(ds, "P_PHBLOB", "blob", "v := utl_raw.concat(dbms_lob.substr(v), hextoraw('EE'));");
         on_exit dropProc(proc);
         assertEq(<0506ee>, ds.exec("begin " + proc + "(:v); end;", {"type": "blob", "value": <0506>}).v);
+    }
+
+    private longOutputTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string proc = makeProc(ds, "P_PHLONG", "raw", "v := utl_raw.copies(v, 1000);");
+        on_exit dropProc(proc);
+        binary out = ds.exec("begin " + proc + "(:v); end;", {"type": "binary", "value": <abcd>}).v;
+        assertEq(2000, out.size());
+        assertEq(<abcdabcd>, out.substr(0, 4));
+        assertEq(<abcd>, out.substr(1998));
+    }
+
+    private emptyTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string proc = makeProc(ds, "P_PHEMPTY", "raw", "v := utl_raw.concat(v, hextoraw('FF'));");
+        on_exit dropProc(proc);
+        string sql = "begin " + proc + "(:v); end;";
+        assertEq(<ff>, ds.exec(sql, {"type": "binary", "value": binary()}).v, "empty binary");
+        assertEq(<ff>, ds.exec(sql, {"type": "binary", "value": ""}).v, "empty string");
+        assertEq(<ff>, ds.exec(sql, {"type": "binary", "value": NULL}).v, "NULL");
+        assertEq(<ff>, ds.exec(sql, {"type": "binary"}).v, "no value");
+    }
+
+    private sizeTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string proc = makeProc(ds, "P_PHSIZE", "raw", "v := utl_raw.concat(v, hextoraw('FF'));");
+        on_exit dropProc(proc);
+        string sql = "begin " + proc + "(:v); end;";
+        # PL/SQL RAW values have at most 32767 bytes
+        binary input = binary(strmul("a", 32000));
+        assertEq(input + <ff>, ds.exec(sql, {"type": "binary", "value": input}).v, "32000 bytes");
+        # above the default buffer size: the server refuses the value for the RAW parameter
+        assertThrows("DBI:ORACLE:OCI-ERROR", \ds.exec(), (sql, {"type": "binary",
+            "value": binary(strmul("a", 70000))}));
+        ds.rollback();
+        assertEq(<01ff>, ds.exec(sql, {"type": "binary", "value": <01>}).v, "after the error");
+    }
+
+    private nullOutputTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string bproc = makeProc(ds, "P_PHNULLB", "raw", "if v = hextoraw('00') then v := null; else "
+            "v := utl_raw.concat(v, hextoraw('FF')); end if;");
+        on_exit dropProc(bproc);
+        string sproc = makeProc(ds, "P_PHNULLS", "varchar2", "if v = 'null' then v := null; else v := v || 'x'; "
+            "end if;");
+        on_exit dropProc(sproc);
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin " + bproc + "(:v); end;");
+        stmt.bindPlaceholders({"type": "binary", "value": <00>});
+        stmt.exec();
+        assertEq(NULL, stmt.getOutput().v, "binary NULL output");
+        stmt.bindPlaceholders({"type": "binary", "value": <01>});
+        stmt.exec();
+        assertEq(<01ff>, stmt.getOutput().v, "binary value after a NULL output");
+        stmt.close();
+
+        stmt.prepare("begin " + sproc + "(:v); end;");
+        stmt.bindPlaceholders({"type": "string", "value": "null"});
+        stmt.exec();
+        assertEq(NULL, stmt.getOutput().v, "string NULL output");
+        stmt.bindPlaceholders({"type": "string", "value": "a"});
+        stmt.exec();
+        assertEq("ax", stmt.getOutput().v, "string value after a NULL output");
     }
 }

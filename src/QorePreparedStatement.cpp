@@ -242,8 +242,10 @@ void OraBindNode::bind(int pos, ExceptionSink* xsink) {
     //printd(5, "OBN::bind() pos: %d type: %s value: (%s)\n", pos, isValue() ? "value" : "placeholder",
     //  value.getTypeName());
     // a node that is bound again (ex: by bindPlaceholders() after bindValues(), as all nodes are bound) frees its
-    // former bind first
+    // former bind first, and no NULL mark of the execution before is kept
     freeBind(xsink);
+    ind = 0;
+    indicator = 0;
     if (*xsink) {
         return;
     }
@@ -2079,60 +2081,58 @@ void OraBindNode::bindBinaryPlaceholder(int pos, ExceptionSink* xsink) {
     QoreOracleConnection* conn = stmt.getData();
 
     dtype = SQLT_LVB;
-    buf.ptr = 0;
+    buf.ptr = nullptr;
 
-    if (value) {
+    // the input value, if any: the bytes of a binary value or of a string (not converted)
+    const void* ptr = nullptr;
+    size_t len = 0;
+    QoreStringValueHelper str(value.isNullOrNothing() || value.getType() == NT_BINARY ? QoreValue() : value);
+    if (!value.isNullOrNothing()) {
         if (value.getType() == NT_BINARY) {
             const BinaryNode* bin = value.get<const BinaryNode>();
-            // if too big, raise an exception (not likely to happen)
-            if (bin->size() > 0x7fffffff) {
-                xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                    "too big to bind as a long binary value, maximum size is %d bytes", bin->size(), 0x7fffffff);
-                return;
-            }
-            size_t size = bin->size() + sizeof(int);
-            if (ORA_RAW_SIZE > size)
-                size = ORA_RAW_SIZE;
-
-            data.ph_maxsize = size;
-
-            if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)bin->getPtr(), bin->size(),
-                (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value", xsink)) {
-                return;
-            }
+            ptr = bin->getPtr();
+            len = bin->size();
         } else {
-            QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
-            if (*xsink)
-                return;
-            // if too big, raise an exception (not likely to happen)
-            if (str->strlen() > 0x7fffffff) {
-                xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                    "too big to bind as a long binary value, maximum size is %d bytes", str->strlen(),
-                    0x7fffffff);
-                return;
-            }
-            size_t size = str->strlen() + sizeof(int);
-            if (ORA_RAW_SIZE > size)
-                size = ORA_RAW_SIZE;
-
-            data.ph_maxsize = size;
-
-            if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)str->c_str(), str->strlen(),
-                (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value from string", xsink)) {
-                return;
-            }
-        }
-    } else {
-        data.ph_maxsize = ORA_RAW_SIZE;
-        buf.ptr = 0;
-
-        if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, ORA_RAW_SIZE, (OCIRaw**)&buf.ptr),
-            "OraBindNode::bindPlaceholder() setup binary placeholder", xsink)) {
-            return;
+            ptr = str->c_str();
+            len = str->size();
         }
     }
 
-    stmt.bindByPos(bndp, pos, buf.ptr, ORA_RAW_SIZE, SQLT_LVB, xsink, &ind);
+    // the buffer has room for the input value and for an output value of the default size; its 4-byte length is
+    // part of the size named to the client
+    size_t size = (len > ORA_RAW_SIZE ? len : ORA_RAW_SIZE) + sizeof(ub4);
+    if (size > 0x7fffffff) {
+        xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is too big to bind as a "
+            "long binary value, maximum size is %d bytes", len, (int)(0x7fffffff - sizeof(ub4)));
+        return;
+    }
+    data.ph_maxsize = (int)size;
+
+    if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, (ub4)size, (OCIRaw**)&buf.ptr),
+        "OraBindNode::bindBinaryPlaceholder() allocate binary buffer", xsink)) {
+        return;
+    }
+    if (len && conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)ptr, (ub4)len,
+        (OCIRaw**)&buf.ptr), "OraBindNode::bindBinaryPlaceholder() assign binary value", xsink)) {
+        return;
+    }
+    // the size named to the client is the size that is allocated
+    ub4 alloc = 0;
+    if (conn->checkerr(OCIRawAllocSize(*conn->env, conn->errhp, (const OCIRaw*)buf.ptr, &alloc),
+        "OraBindNode::bindBinaryPlaceholder() get binary buffer size", xsink)) {
+        return;
+    }
+    if (alloc < size) {
+        xsink->raiseException("BIND-ERROR", "position %d: the buffer for the binary placeholder has %u bytes, but %zu "
+            "bytes are needed", pos, (unsigned)alloc, size);
+        return;
+    }
+    // no input value: NULL
+    if (!len) {
+        ind = -1;
+    }
+
+    stmt.bindByPos(bndp, pos, buf.ptr, (sb4)alloc, SQLT_LVB, xsink, &ind);
 }
 
 void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
