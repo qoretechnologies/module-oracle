@@ -2488,6 +2488,10 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
         return output.refSelf();
     }
 
+    // the marks are set before the read: a read that finds the connection lost can end with the nodes of the
+    // statement deleted, so that the node is not touched after an error
+    output_read = true;
+    output_failed = true;
     ValueHolder rv(xsink);
     if (array) {
         rv = buf.arraybind->getOutputValue(xsink, *this, true);
@@ -2497,11 +2501,10 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
         // the value is copied: the buffers stay bound for the next execution
         rv = OraColumnValue::getValue(xsink, horizontal, false);
     }
-    output_read = true;
     if (*xsink) {
-        output_failed = true;
         return QoreValue();
     }
+    output_failed = false;
 
     // the statement of a "resultset" placeholder belongs to the caller
     if (!(!array && dtype == SQLT_RSET && alt_output && rv->getType() == NT_OBJECT)) {
@@ -2771,15 +2774,14 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
 
     int pos = 1;
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
+        // the kind is taken before the bind: a bind that finds the connection lost can end with the nodes of the
+        // statement deleted, so that neither the node nor the list is touched after an error
+        const bool is_value = (*i)->isValue();
         (*i)->bind(pos, xsink);
 
         if (*xsink) {
             // the statement is not executed until a node of this kind is bound again
-            if ((*i)->isValue()) {
-                values_bind_failed = true;
-            } else {
-                placeholders_bind_failed = true;
-            }
+            (is_value ? values_bind_failed : placeholders_bind_failed) = true;
             return -1;
         }
 
@@ -3018,7 +3020,12 @@ QoreHashNode* QorePreparedStatement::getOutputHash(bool rows, ExceptionSink* xsi
         //printd(5, "QorePreparedStatement::getOutputHash() this: %p i: %p '%s' (%s) dtype: %d\n", this, *i,
         //  (*i)->data.getName(), (*i)->data.ph_type, (*i)->dtype);
         if ((*i)->isPlaceholder()) {
-            h->setKeyValue((*i)->data.getName(), (*i)->getValue(rows, xsink), xsink);
+            // the value is read before the name: neither the node nor the list is touched after an error
+            ValueHolder v((*i)->getValue(rows, xsink), xsink);
+            if (*xsink) {
+                return nullptr;
+            }
+            h->setKeyValue((*i)->data.getName(), v.release(), xsink);
             if (*xsink) {
                 return nullptr;
             }

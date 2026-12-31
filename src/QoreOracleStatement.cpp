@@ -870,6 +870,11 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
             if (*xsink)
                 break;
         }
+        // a value that cannot be read ends the fetch: a read that finds the connection lost can end with the
+        // columns of the statement deleted, so that neither the columns nor the statement handle are used again
+        if (*xsink) {
+            break;
+        }
 
         ++num_rows;
         if (rows > 0 && num_rows == rows)
