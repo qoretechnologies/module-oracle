@@ -905,7 +905,9 @@ public:
             QoreValue n = li.getValue();
             qore_type_t t = n.getType();
 
-            if (t == NT_NOTHING || t == NT_NULL) {
+            // Empty binary inputs are SQL NULL even when another row requires a locator.
+            if (t == NT_NOTHING || t == NT_NULL
+                    || (in_only && this->t == NT_BINARY && t == NT_BINARY && !n.get<const BinaryNode>()->size())) {
                 ind_list[ind] = -1;
                 lhvec[ind] = 0;
                 continue;

@@ -11,6 +11,7 @@ class OracleBinaryArrayTest inherits QUnit::Test {
         addTestCase("Oracle receives RAW binds without temporary locators", \typeTest());
         addTestCase("short binary list into RAW", \rawTest());
         addTestCase("BLOB list at the direct bind boundary and rebind", \blobTest());
+        addTestCase("empty binaries alongside temporary BLOBs", \mixedTest());
         addTestCase("PL/SQL RAW parameter", \procedureTest());
         set_return_value(main());
     }
@@ -69,6 +70,18 @@ class OracleBinaryArrayTest inherits QUnit::Test {
         st.exec();
         st.close();
         assertEq((<00ff00>, NULL, edge, NULL, <12>, large, NULL, <00>, <abcd>),
+            ds.select("select b from " + tableName() + " order by id").b);
+    }
+
+    private mixedTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        on_exit ds.exec("drop table " + tableName() + " purge");
+        binary large = binary(sprintf("%04001d", 1));
+        string insert = "insert into " + tableName() + " (id,b) values (%v,%v)";
+        ds.exec(insert, (1,2,3,4,5), (binary(""), large, binary(""), <00ff00>, binary("")));
+        ds.exec(insert, (6,7,8,9), (binary(""), binary(""), large, binary("")));
+        assertEq((NULL, large, NULL, <00ff00>, NULL, NULL, NULL, large, NULL),
             ds.select("select b from " + tableName() + " order by id").b);
     }
 
