@@ -5,8 +5,9 @@
     @tableofcontents
 
     @section oracle3_4_3 oracle Driver Version 3.4.3
-    - Input arrays of binary values up to 4000 bytes per value now bind directly without temporary BLOBs.
-      Empty binaries in input arrays now bind as SQL NULL instead of raising ORA-24801.
+    - Input arrays of binary values up to 4000 bytes per value now bind directly as RAW without temporary BLOBs.
+      Empty binaries and empty strings in input arrays now bind as SQL NULL instead of raising ORA-24801.
+      Use <tt>EMPTY_BLOB()</tt> in SQL to store an empty BLOB that is not NULL.
       (<a href="https://github.com/qoretechnologies/qore/issues/882">qore#882</a>).
     - supported binding relative date values (single values, lists with \c NULL, and scalar values in list binds)
       as Oracle \c INTERVAL \c DAY \c TO \c SECOND and \c INTERVAL \c YEAR \c TO \c MONTH values

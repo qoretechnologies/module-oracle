@@ -883,10 +883,10 @@ public:
     DLLLOCAL DynamicArrayBindBinaryGenericLob(const QoreListNode* l, bool blob)
             : AbstractDynamicArrayBindData(l), lob_type(blob ? SQLT_BLOB : SQLT_CLOB),
             t(blob ? NT_BINARY : NT_STRING), tname(blob ? "binary" : "string") {
-        clear();
     }
 
-    DLLLOCAL virtual ~DynamicArrayBindBinaryGenericLob() {
+    DLLLOCAL ~DynamicArrayBindBinaryGenericLob() override {
+        clear();
     }
 
     DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
@@ -905,9 +905,7 @@ public:
             QoreValue n = li.getValue();
             qore_type_t t = n.getType();
 
-            // Empty binary inputs are SQL NULL even when another row requires a locator.
-            if (t == NT_NOTHING || t == NT_NULL
-                    || (in_only && this->t == NT_BINARY && t == NT_BINARY && !n.get<const BinaryNode>()->size())) {
+            if (t == NT_NOTHING || t == NT_NULL) {
                 ind_list[ind] = -1;
                 lhvec[ind] = 0;
                 continue;
@@ -918,6 +916,18 @@ public:
                     "0) expecting type \"%s\"; all list elements must be of the same type to effect an array "
                     "bind", n.getTypeName(), ind, tname);
                 return -1;
+            }
+
+            void* ptr;
+            size_t size;
+            if (getBindData(ptr, size, n, enc, xsink)) {
+                assert(*xsink);
+                return -1;
+            }
+            // Match direct binds without creating a locator or issuing a zero-byte LOB write.
+            if (in_only && !size) {
+                ind_list[ind] = -1;
+                continue;
             }
 
             // allocate LOB descriptor
@@ -938,12 +948,6 @@ public:
 
             lavec[ind] = true;
 
-            void* ptr;
-            size_t size;
-            if (getBindData(ptr, size, n, enc, xsink)) {
-                assert(*xsink);
-                return -1;
-            }
             //printd(5, "DynamicArrayBindBinaryGenericLob::setupBindImpl() %lu/%lu: descr: %p p: %p len: %lu\n", ind,
             //    l->size(), lhvec[ind], b->getPtr(), b->size());
 
