@@ -210,6 +210,8 @@ int OraBindNode::set(QoreValue v, ExceptionSink* xsink) {
 
 void OraBindNode::clear(ExceptionSink* xsink, bool free_name) {
     clearOutput(xsink);
+    // the bind handle was freed with the statement handle
+    bndp = nullptr;
     if (isValue()) {
         resetValue(xsink);
     } else {
@@ -350,6 +352,7 @@ public:
     }
 
     DLLLOCAL void setDynamic(int i, T* p) {
+        freeEntry(ptrvec[i]);
         ptrvec[i] = (size_t)p;
     }
 
@@ -362,11 +365,26 @@ public:
     }
 
     DLLLOCAL void resize(size_t size) {
+        for (size_t i = size; i < ptrvec.size(); ++i) {
+            freeEntry(ptrvec[i]);
+        }
         ptrvec.resize(size);
     }
 
     DLLLOCAL void clear() {
+        for (size_t& v : ptrvec) {
+            freeEntry(v);
+        }
         ptrvec.clear();
+    }
+
+private:
+    //! frees an entry that the vector owns (not a static entry, which has the low bit set)
+    DLLLOCAL static void freeEntry(size_t& v) {
+        if (v && !(v & 1)) {
+            free((T*)v);
+        }
+        v = 0;
     }
 };
 
@@ -1482,6 +1500,8 @@ public:
 
     DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
         *bufpp = (void*)&vec[iter];
+        // the length of the execution before was written here
+        len_list[iter] = sizeof(OCINumber);
         *alenp = &len_list[iter];
     }
 
@@ -2456,6 +2476,17 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
     // a value that is read again is the value read first (the statement handle of a result set is taken by the
     // first read)
     if (output_read) {
+        if (output_failed) {
+            xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "placeholder '%s': reading its output value failed; it "
+                "can be read again after the next execution", data.getName());
+            return QoreValue();
+        }
+        // the statement of a "resultset" placeholder is not kept (output is empty; a NULL cursor is kept as NULL)
+        if (!array && dtype == SQLT_RSET && alt_output && output.isNothing()) {
+            xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "placeholder '%s': the result set was already taken; it "
+                "can be read again after the next execution", data.getName());
+            return QoreValue();
+        }
         return output.refSelf();
     }
 
@@ -2468,12 +2499,16 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
         // the value is copied: the buffers stay bound for the next execution
         rv = OraColumnValue::getValue(xsink, horizontal, false);
     }
+    output_read = true;
     if (*xsink) {
+        output_failed = true;
         return QoreValue();
     }
 
-    output = rv->refSelf();
-    output_read = true;
+    // the statement of a "resultset" placeholder belongs to the caller
+    if (!(!array && dtype == SQLT_RSET && alt_output && rv->getType() == NT_OBJECT)) {
+        output = rv->refSelf();
+    }
     return rv.release();
 }
 
@@ -2590,6 +2625,7 @@ int QorePreparedStatement::execDescribe(ExceptionSink* xsink) {
 
 void QorePreparedStatement::clear(ExceptionSink* xsink) {
     //printd(5, "QorePreparedStatement::clear() this: %p\n", this);
+    output_ready = false;
 
     QoreOracleStatement::reset(xsink);
 
@@ -2609,6 +2645,7 @@ void QorePreparedStatement::clear(ExceptionSink* xsink) {
 }
 
 void QorePreparedStatement::reset(ExceptionSink* xsink) {
+    output_ready = false;
     QoreOracleStatement::reset(xsink);
 
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
@@ -2971,8 +3008,12 @@ QoreHashNode* QorePreparedStatement::getOutputHash(bool rows, ExceptionSink* xsi
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
         //printd(5, "QorePreparedStatement::getOutputHash() this: %p i: %p '%s' (%s) dtype: %d\n", this, *i,
         //  (*i)->data.getName(), (*i)->data.ph_type, (*i)->dtype);
-        if ((*i)->isPlaceholder())
+        if ((*i)->isPlaceholder()) {
             h->setKeyValue((*i)->data.getName(), (*i)->getValue(rows, xsink), xsink);
+            if (*xsink) {
+                return nullptr;
+            }
+        }
     }
 
     return *xsink ? nullptr : h.release();

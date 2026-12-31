@@ -37,7 +37,9 @@
     - an in/out placeholder of type \c "binary" or \c "blob" with an input value is bound with room for its output
       value; the bytes of a string given as its value are bound as they are
     - a placeholder bound again after an execution that gave it a \c NULL value is bound with its new value
-    - output values can be read more than once, and only after a successful execution (see @ref ora_output_values)
+    - output values can be read more than once, except a result set, and only after a successful execution (see
+      @ref ora_output_values)
+    - a statement is prepared and bound again with new bind handles when its connection was lost and made again
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)

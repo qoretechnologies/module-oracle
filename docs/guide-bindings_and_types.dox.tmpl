@@ -62,7 +62,10 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
     The output values of a prepared statement (\c SQLStatement::getOutput() and \c SQLStatement::getOutputRows())
     can be read only after a successful execution since the last bind; otherwise a \c DBI:ORACLE:OUTPUT-ERROR
     exception is raised.  They can be read more than once: each read after an execution gives the same values,
-    including the same result set of a \c "hash" or \c "resultset" placeholder.
+    including the same result set data of a \c "hash" placeholder, except the result set of a \c "resultset"
+    placeholder, which is given to the first read only (as an \c SQLStatement object that belongs to the caller); a
+    further read raises a \c DBI:ORACLE:OUTPUT-ERROR exception until the next execution, as does a further read of a
+    placeholder whose output value could not be read.
 
     An in/out placeholder that is executed again without a new bind sends the output value of the execution before as
     its input value (ex: \c NULL, if the execution before gave it no value).

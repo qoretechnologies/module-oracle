@@ -221,10 +221,14 @@ public:
     dvoid* pIndicator;
 
     //! the output value read since the last execution (output values are read by copying them, except the statement
-    //! handle of a result set, so a value read again must be this value)
+    //! handle of a result set, so a value read again must be this value); the statement of a \c "resultset"
+    //! placeholder is not kept here: it belongs to the caller, and a second read raises an exception
     QoreValue output;
-    //! true if \a output holds the output value read since the last execution
+    //! true if the output value was read since the last execution
     bool output_read = false;
+    //! true if reading the output value failed since the last execution (ex: a result set's statement handle was
+    //! taken and fetching it failed): it is not read again until the next execution
+    bool output_failed = false;
 
     // for value nodes
     DLLLOCAL OraBindNode(QoreOracleStatement& stmt, QoreValue v) :
@@ -276,6 +280,7 @@ public:
             output.discard(xsink);
             output = QoreValue();
             output_read = false;
+            output_failed = false;
         }
     }
 
@@ -310,10 +315,11 @@ protected:
     */
     bool placeholders_bind_failed = false;
 
-    //! returns true if the statement is not executed until it is bound again
-    //! true if the output values can be read: set by a successful execution, cleared by each bind and execution
+    //! true if the output values can be read: set by a successful execution, cleared by each bind and execution and
+    //! when the statement is cleared or reset
     bool output_ready = false;
 
+    //! returns true if the statement is not executed until it is bound again
     DLLLOCAL bool bindFailed() const {
         return values_bind_failed || placeholders_bind_failed;
     }
