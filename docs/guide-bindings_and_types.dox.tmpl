@@ -49,6 +49,14 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
         error_description : <NULL>;
     @endcode
 
+    @section ora_failed_bind A Failed Bind
+
+    If binding the values of a prepared statement fails (ex: with \c SQLStatement::bind(),
+    \c SQLStatement::bindValues(), \c SQLStatement::bindPlaceholders(), or \c SQLStatement::exec() with arguments),
+    the statement is not executed until it is bound again: executing it raises a \c BIND-ERROR exception, as the
+    failed bind can have replaced some of its values.  Values and placeholders are bound again separately: the kind
+    whose bind failed has to be bound again (\c SQLStatement::bind() binds both).
+
     @section timezone Time Zone Support
 
     The driver now sets the server's time zone rules when the connection is established; this is taken from the

@@ -232,6 +232,13 @@ void OraBindNode::bind(int pos, ExceptionSink* xsink) {
         return;
     }
 
+    // a placeholder whose last bind failed has no type
+    if (!data.ph_type) {
+        xsink->raiseException("BIND-ERROR", "position %d: placeholder '%s' has no type, as its last bind failed; bind "
+            "the placeholders again", pos, data.ph_name ? data.ph_name : "<unknown>");
+        return;
+    }
+
     // TODO/FIXME: NTY is not possible to bind as IN OUT yet
     if (data.isType(ORACLE_OBJECT) || data.isType(ORACLE_COLLECTION)) {
         bindPlaceholder(pos, xsink);
@@ -2451,6 +2458,12 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         OracleCommitCall& call) {
     assert(conn.svchp);
 
+    if (bindFailed()) {
+        xsink->raiseException("BIND-ERROR", "%s: the last bind of the statement failed; it is not executed until it "
+            "is bound again", who);
+        return -1;
+    }
+
     // Check for interrupt before query execution
     if (qore_check_cancel(xsink)) {
         return -1;
@@ -2623,8 +2636,11 @@ int QorePreparedStatement::prepare(const QoreString& sql, const QoreListNode* ar
     if (QoreOracleStatement::prepare(*str, xsink))
         return -1;
 
-    if (!node_list.empty() && bindOracle(xsink))
+    // a statement whose last bind failed is not bound when it is prepared again on a new session (it would fail
+    // again, and so the new connection for the other statements); it is not executed until it is bound again
+    if (!node_list.empty() && !bindFailed() && bindOracle(xsink)) {
         return -1;
+    }
 
     return 0;
 }
@@ -2643,10 +2659,12 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
             // issue #2154: do not allow array binds with select statements
             if (is_select) {
                 xsink->raiseException("BIND-ERROR", "cannot perform an array bind with a select statement");
+                values_bind_failed = true;
                 return -1;
             }
             const QoreListNode* l = w->value.get<const QoreListNode>();
             if (setArraySize(i + 1, l->size(), xsink)) {
+                values_bind_failed = true;
                 return -1;
             }
         }
@@ -2657,6 +2675,12 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
         (*i)->bind(pos, xsink);
 
         if (*xsink) {
+            // the statement is not executed until a node of this kind is bound again
+            if ((*i)->isValue()) {
+                values_bind_failed = true;
+            } else {
+                placeholders_bind_failed = true;
+            }
             return -1;
         }
 
@@ -2668,6 +2692,9 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
 }
 
 int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) {
+    // the statement is not executed until all nodes are set and bound
+    values_bind_failed = true;
+    placeholders_bind_failed = true;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
 
@@ -2679,6 +2706,9 @@ int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) 
         }
     }
 
+    // all nodes are set; bindOracle() marks the kind of a node that cannot be bound
+    values_bind_failed = false;
+    placeholders_bind_failed = false;
     if (bindOracle(xsink)) {
         return -1;
     }
@@ -2687,6 +2717,8 @@ int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) 
 }
 
 int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionSink* xsink) {
+    // the statement is not executed until all nodes of this kind are set and bound
+    placeholders_bind_failed = true;
     unsigned arg_offset = 0;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
@@ -2700,6 +2732,8 @@ int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionS
             return -1;
     }
 
+    // all nodes of this kind are set; bindOracle() marks the kind of a node that cannot be bound
+    placeholders_bind_failed = false;
     if (bindOracle(xsink))
         return -1;
 
@@ -2707,6 +2741,8 @@ int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionS
 }
 
 int QorePreparedStatement::bindValues(const QoreListNode* args, ExceptionSink* xsink) {
+    // the statement is not executed until all nodes of this kind are set and bound
+    values_bind_failed = true;
     unsigned arg_offset = 0;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
@@ -2720,6 +2756,8 @@ int QorePreparedStatement::bindValues(const QoreListNode* args, ExceptionSink* x
             return -1;
     }
 
+    // all nodes of this kind are set; bindOracle() marks the kind of a node that cannot be bound
+    values_bind_failed = false;
     if (bindOracle(xsink))
         return -1;
 

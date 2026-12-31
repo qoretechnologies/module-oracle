@@ -272,6 +272,21 @@ protected:
     QoreListNode* args_copy = nullptr;
     bool hasOutput = false;
     bool defined = false;
+    //! true while the last bind of the values failed: the statement is not executed until they are bound again
+    /** set when a bind of the values starts or when binding a value node fails, cleared when all value nodes are set
+        by bind() or bindValues()
+    */
+    bool values_bind_failed = false;
+    //! true while the last bind of the placeholders failed: the statement is not executed until they are bound again
+    /** set when a bind of the placeholders starts or when binding a placeholder node fails, cleared when all
+        placeholder nodes are set by bind() or bindPlaceholders()
+    */
+    bool placeholders_bind_failed = false;
+
+    //! returns true if the statement is not executed until it is bound again
+    DLLLOCAL bool bindFailed() const {
+        return values_bind_failed || placeholders_bind_failed;
+    }
 
     DLLLOCAL void parseQuery(const QoreListNode* args, ExceptionSink* xsink);
 
