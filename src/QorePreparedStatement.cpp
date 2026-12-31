@@ -878,104 +878,6 @@ public:
     }
 };
 
-/*
-typedef PtrVec<void> BinVec;
-
-class DynamicArrayBindBinary : public AbstractDynamicArrayBindData {
-public:
-    DLLLOCAL DynamicArrayBindBinary(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
-    }
-
-    DLLLOCAL virtual ~DynamicArrayBindBinary() {
-    }
-
-    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
-        alen_list.resize(l->size());
-
-        unsigned max = 0;
-
-        ConstListIterator li(l);
-        while (li.next()) {
-            const AbstractQoreNode* n = li.getValue();
-            qore_type_t t = get_node_type(n);
-
-            if (t == NT_NOTHING || t == NT_NULL) {
-                ind_list[li.index()] = -1;
-                binvec.setDynamic(0);
-                continue;
-            }
-
-            if (t != NT_BINARY) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting from "
-                    "0) expecting type \"binary\"; all list elements must be of the same type to effect an array "
-                    "bind", n.getTypeName(), li.index());
-                return -1;
-            }
-
-            assert(!ind_list[li.index()]);
-
-            const BinaryNode* b = reinterpret_cast<const BinaryNode*>(n);
-
-            if (b->size() > max)
-                max = b->size();
-
-            alen_list[li.index()] = b->size();
-
-            if (in_only)
-                binvec.setStatic(b->getPtr());
-            else {
-                void* p = malloc(b->size());
-                if (!p) {
-                xsink->outOfMemory();
-                return -1;
-                }
-                memcpy(p, b->getPtr(), b->size());
-                binvec.setDynamic(p);
-            }
-        }
-
-        bn.dtype = SQLT_BIN;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC);
-
-        assert(binvec.size() == l->size());
-        //printd(5, "DynamicArrayBindBinary::setupBind() this: %p size: %d\n", this, (int)l->size());
-        return 0;
-    }
-
-    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
-        *bufpp = (void*)binvec.get(iter);
-        *alenp = alen_list[iter];
-        //printd(5, "DynamicArrayBindBinary::bindCallbackImpl() ix: %d bufpp: %p (%s) len: %d\n", iter, bufpp,
-        //  binvec.get(iter), alen_list[iter]);
-    }
-
-    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
-        assert(false);
-        return 0;
-    }
-
-    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
-        assert(false);
-    }
-
-    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
-        assert(false);
-        return 0;
-    }
-
-    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
-        binvec.clear();
-        return 0;
-    }
-
-protected:
-    typedef std::vector<ub4> ub4_list_t;
-    ub4_list_t alen_list;
-
-    BinVec binvec;
-};
-*/
-
 class DynamicArrayBindBinaryGenericLob : public AbstractDynamicArrayBindData {
 public:
     DLLLOCAL DynamicArrayBindBinaryGenericLob(const QoreListNode* l, bool blob)
@@ -1125,6 +1027,61 @@ class DynamicArrayBindBinaryBlob : public DynamicArrayBindBinaryGenericLob {
 public:
     DLLLOCAL DynamicArrayBindBinaryBlob(const QoreListNode* l) : DynamicArrayBindBinaryGenericLob(l, true) {
     }
+
+    DLLLOCAL int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) override {
+        // OCI uses one type for the entire array. Keep the locator path for large or in/out binds.
+        ub4 width = 1;
+        bool direct = in_only;
+        if (direct) {
+            ConstListIterator it(l);
+            while (it.next()) {
+                QoreValue v = it.getValue();
+                if (v.isNullOrNothing()) {
+                    continue;
+                }
+                if (v.getType() != NT_BINARY || v.get<const BinaryNode>()->size() > LOB_THRESHOLD) {
+                    direct = false;
+                    break;
+                }
+                width = std::max(width, static_cast<ub4>(v.get<const BinaryNode>()->size()));
+            }
+        }
+        if (!direct) {
+            return DynamicArrayBindBinaryGenericLob::setupBindImpl(bn, pos, in_only, xsink);
+        }
+
+        // Own the bytes until OCI has finished all callbacks, including delayed statement execution.
+        bytes.resize(l->size());
+        ConstListIterator it(l);
+        while (it.next()) {
+            QoreValue v = it.getValue();
+            if (v.isNullOrNothing() || !v.get<const BinaryNode>()->size()) {
+                ind_list[it.index()] = -1;
+                continue;
+            }
+            const BinaryNode* b = v.get<const BinaryNode>();
+            bytes[it.index()].assign(static_cast<const char*>(b->getPtr()), b->size());
+        }
+        bn.dtype = SQLT_BIN;
+        bn.stmt.bindByPos(bn.bndp, pos, nullptr, width, SQLT_BIN, xsink, nullptr, OCI_DATA_AT_EXEC);
+        return *xsink ? -1 : 0;
+    }
+
+    DLLLOCAL void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) override {
+        if (bytes.empty()) {
+            return DynamicArrayBindBinaryGenericLob::bindCallbackImpl(bindp, iter, bufpp, alenp);
+        }
+        *bufpp = bytes[iter].data();
+        *alenp = bytes[iter].size();
+    }
+
+    DLLLOCAL int resetImpl(ExceptionSink* xsink) override {
+        bytes.clear();
+        return DynamicArrayBindBinaryGenericLob::resetImpl(xsink);
+    }
+
+private:
+    std::vector<std::string> bytes;
 
     DLLLOCAL virtual int getBindData(void*& ptr, size_t& size, const QoreValue& n, const QoreEncoding* enc,
             ExceptionSink* xsink) {

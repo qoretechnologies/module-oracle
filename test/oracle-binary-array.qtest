@@ -1,0 +1,83 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%requires QUnit
+%requires oracle
+%exec-class OracleBinaryArrayTest
+
+class OracleBinaryArrayTest inherits QUnit::Test {
+    constructor() : QUnit::Test("Oracle binary array binds", "1.0", \ARGV) {
+        addTestCase("Oracle receives RAW binds without temporary locators", \typeTest());
+        addTestCase("short binary list into RAW", \rawTest());
+        addTestCase("BLOB list at the direct bind boundary and rebind", \blobTest());
+        addTestCase("PL/SQL RAW parameter", \procedureTest());
+        set_return_value(main());
+    }
+
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_ORACLE;
+        if (!target) {
+            testSkip("Oracle test database required");
+        }
+        Datasource ds(target);
+        ds.exec("create table " + tableName() + " (id number, b blob, r raw(2000))");
+        return ds;
+    }
+
+    private string tableName() {
+        return "t_bin882_" + getpid();
+    }
+
+    private typeTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        on_exit ds.exec("drop table " + tableName() + " purge");
+        # DUMP reports the bind type before conversion to the target column.
+        ds.exec("insert into " + tableName() + " (id) values (to_number(regexp_substr(dump(%v,10,1,1),'[0-9]+')))",
+            (<00ff>, binary(sprintf("%04000d", 0))));
+        assertEq((23,23), ds.select("select id from " + tableName()).id);
+    }
+
+    private rawTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        on_exit ds.exec("drop table " + tableName() + " purge");
+        ds.exec("insert into " + tableName() + " (id,r) values (%v,%v)", (1,2,3,4),
+            (NULL, <00ff00>, binary(""), <ab>));
+        assertEq((NULL, <00ff00>, NULL, <ab>), ds.select("select r from " + tableName() + " order by id").r);
+        ds.exec("delete from " + tableName());
+        ds.exec("insert into " + tableName() + " (id,r) values (%v,%v)", (1,2), (binary(""), binary("")));
+        assertEq((NULL, NULL), ds.select("select r from " + tableName()).r);
+    }
+
+    private blobTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        on_exit ds.exec("drop table " + tableName() + " purge");
+        binary edge = binary(sprintf("%04000d", 0));
+        binary large = binary(sprintf("%04001d", 1));
+        assertEq(4000, edge.size());
+        assertEq(4001, large.size());
+        SQLStatement st(ds);
+        st.prepare("insert into " + tableName() + " (id,b) values (%v,%v)");
+        st.bind((1,2,3,4), (<00ff00>, NULL, edge, binary("")));
+        st.exec();
+        st.bind((5,6,7), (<12>, large, NULL));
+        st.exec();
+        st.bind((8,9), (<00>, <abcd>));
+        st.exec();
+        st.close();
+        assertEq((<00ff00>, NULL, edge, NULL, <12>, large, NULL, <00>, <abcd>),
+            ds.select("select b from " + tableName() + " order by id").b);
+    }
+
+    private procedureTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        on_exit ds.exec("drop table " + tableName() + " purge");
+        ds.exec("declare procedure putval(i number, v raw) is begin insert into " + tableName()
+            + " (id,r) values (i,v); end; begin putval(%v,%v); end;", (1,2), (<120034>, <ff>));
+        assertEq((<120034>, <ff>), ds.select("select r from " + tableName() + " order by id").r);
+    }
+}
