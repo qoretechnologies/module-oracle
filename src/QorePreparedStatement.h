@@ -376,7 +376,19 @@ public:
         std::unique_ptr<QoreString> ns(str);
         str = nullptr;
 
-        return prepare(*ns, nullptr, false, xsink);
+        if (prepare(*ns, nullptr, false, xsink)) {
+            // a handle that holds no prepared and bound statement is freed, and the SQL text is kept, so that the
+            // next call prepares the statement again
+            if (stmthp) {
+                del();
+                stmthp = nullptr;
+            }
+            if (!str) {
+                str = ns.release();
+            }
+            return -1;
+        }
+        return 0;
     }
 
     // this function is called when the DB connection has been lost to free all the statement's data

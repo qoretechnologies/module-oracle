@@ -26,7 +26,8 @@
       opened again on its next use
     - <b>other statements</b>: a statement that was prepared or bound, and not executed, when another call connected to
       the server again is prepared again on the new session, with the values bound to it, before it is bound or
-      executed
+      executed; a statement whose handle was freed with the lost connection raises \c DBI:ORACLE:OUTPUT-ERROR from
+      @ref Qore::SQL::SQLStatement::affectedRows() "SQLStatement::affectedRows()" until it is executed again
     - <b>if the connection cannot be made again</b>: the lost connection error is raised, followed by the error raised
       when connecting again (ex: \c ORA-28000 for a locked account), and the \c Datasource is closed and is opened
       again on its next use

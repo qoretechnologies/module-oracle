@@ -2513,6 +2513,13 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
 }
 
 int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oci_flags) {
+    // a statement whose handle was freed with a lost connection is prepared and bound again on the new session
+    // first, so that the call has the commit kind of the prepared statement; a statement whose last bind failed is
+    // refused in executeIntern()
+    if (!bindFailed() && freedByLostConnection() && rebindAbortedConnection(xsink)) {
+        return -1;
+    }
+
     // the state is on the stack, as an error can reset the statement and delete the connection
     OracleCommitCall call((oci_flags & OCI_DESCRIBE_ONLY) ? OracleCommitKind::None : commit_kind);
     int rc = executeIntern(xsink, who, oci_flags, call);
@@ -2529,11 +2536,6 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
     if (bindFailed()) {
         xsink->raiseException("BIND-ERROR", "%s: the last bind of the statement failed; it is not executed until it "
             "is bound again", who);
-        return -1;
-    }
-
-    // prepared and bound again on the new session
-    if (freedByLostConnection() && rebindAbortedConnection(xsink)) {
         return -1;
     }
 
@@ -3163,6 +3165,11 @@ QoreColumnarResult* QorePreparedStatement::execWithPrologueColumnar(ExceptionSin
 #endif
 
 int QorePreparedStatement::affectedRows(ExceptionSink* xsink) {
+    if (!stmthp) {
+        xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "the number of affected rows can be read only after a "
+            "successful execution in the session of the connection");
+        return -1;
+    }
     int rc = 0;
     getData()->checkerr(OCIAttrGet(stmthp, OCI_HTYPE_STMT, &rc, 0, OCI_ATTR_ROW_COUNT, getData()->errhp),
         "QorePreparedStatement::affectedRows()", xsink);

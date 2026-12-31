@@ -6,7 +6,9 @@
 
     @section oracle3_4_3 oracle Driver Version 3.4.3
     - a statement that was prepared or bound when another call connected to the server again is prepared again on the
-      new session before it is bound or executed (see @ref ora_lost_connection_handling)
+      new session before it is bound or executed, and @ref Qore::SQL::SQLStatement::affectedRows()
+      "SQLStatement::affectedRows()" of a statement whose handle was freed with a lost connection raises
+      \c DBI:ORACLE:OUTPUT-ERROR (see @ref ora_lost_connection_handling)
     - Input arrays of binary values up to 4000 bytes per value now bind directly as RAW without temporary BLOBs.
       Empty binaries and empty strings in input arrays now bind as SQL NULL instead of raising ORA-24801.
       Use <tt>EMPTY_BLOB()</tt> in SQL to store an empty BLOB that is not NULL.
