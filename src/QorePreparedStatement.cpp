@@ -939,7 +939,8 @@ public:
             assert(lhvec[ind]);
             assert(!ind_list[ind]);
 
-            // create temporary LOB
+            // create temporary LOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, lhvec[ind], OCI_DEFAULT, OCI_DEFAULT,
                 lob_type == SQLT_BLOB ? OCI_TEMP_BLOB : OCI_TEMP_CLOB, FALSE, OCI_DURATION_SESSION),
                 "DynamicArrayBindBinaryGenericLob::setupBindImpl() create temporary LOB", xsink)) {
@@ -1010,12 +1011,15 @@ protected:
     const char* tname;
 
     QoreOracleConnection* conn = nullptr;
+    // the service context of the session that made the temporary LOBs
+    const OCISvcCtx* lob_svchp = nullptr;
 
     DLLLOCAL void clear() {
         for (size_t i = 0; i < lhvec.size(); ++i) {
             if (lhvec[i]) {
-                // temporary LOBs of a lost session were released by the server and cannot be freed
-                if (lavec[i] && !conn->isLost()) {
+                // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
+                // on a new session of the connection
+                if (lavec[i] && conn->isCurrentSession(lob_svchp)) {
                     OCILobFreeTemporary(conn->svchp, conn->errhp, lhvec[i]);
                 }
                 OCIDescriptorFree(lhvec[i], OCI_DTYPE_LOB);
@@ -1024,6 +1028,7 @@ protected:
         lhvec.clear();
         lavec.clear();
         conn = nullptr;
+        lob_svchp = nullptr;
     }
 
     DLLLOCAL virtual int getBindData(void*& ptr, size_t& size, const QoreValue& n, const QoreEncoding* enc,
@@ -1499,6 +1504,8 @@ protected:
     bool lob_allocated;
     OCILobLocator* loc;
     QoreOracleConnection* conn;
+    // the service context of the session that made the temporary LOB
+    const OCISvcCtx* lob_svchp = nullptr;
 
 public:
     DLLLOCAL DynamicSingleValueBinary(const BinaryNode* n_b) : b(n_b), lob_allocated(false), loc(0), conn(0) {
@@ -1508,8 +1515,9 @@ public:
         if (loc) {
             if (lob_allocated) {
                 assert(conn);
-                // temporary LOBs of a lost session were released by the server and cannot be freed
-                if (!conn->isLost()) {
+                // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
+                // on a new session of the connection
+                if (conn->isCurrentSession(lob_svchp)) {
                     OCILobFreeTemporary(conn->svchp, conn->errhp, loc);
                 }
             }
@@ -1530,7 +1538,8 @@ public:
                 return -1;
             }
 
-            // create temporary BLOB
+            // create temporary BLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, loc, OCI_DEFAULT, OCI_DEFAULT,
                 OCI_TEMP_BLOB, FALSE, OCI_DURATION_SESSION),
                 "DynamicSingleValueBinary::setupBindImpl() create temporary BLOB", xsink)) {
@@ -1820,7 +1829,8 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (conn->descriptorAlloc((dvoid**)&strlob, OCI_DTYPE_LOB, "OraBindNode::bindValue() alloc LOB descriptor", xsink))
                 return;
 
-            // create temporary CLOB
+            // create temporary CLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, strlob, OCI_DEFAULT, OCI_DEFAULT, OCI_TEMP_CLOB, FALSE, OCI_DURATION_SESSION),
                                 "OraBindNode::bindValue() create temporary CLOB", xsink))
                 return;
@@ -1897,7 +1907,8 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (conn->descriptorAlloc((dvoid**)&strlob, OCI_DTYPE_LOB, "OraBindNode::bindValue() alloc LOB descriptor", xsink))
                 return;
 
-            // create temporary BLOB
+            // create temporary BLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, strlob, OCI_DEFAULT, OCI_DEFAULT, OCI_TEMP_BLOB, FALSE, OCI_DURATION_SESSION),
                                 "OraBindNode::bindValue() create temporary BLOB", xsink))
                 return;
@@ -2371,14 +2382,15 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
     if (strlob) {
         if (lob_allocated) {
             QoreOracleConnection* conn = stmt.getData();
-            // temporary LOBs of a lost session were released by the server when the session ended and cannot be
-            // freed
-            if (!conn->isLost()) {
+            // the temporary LOBs of a lost session were released by the server when the session ended and cannot be
+            // freed, also not on a new session of the connection
+            if (conn->isCurrentSession(lob_svchp)) {
                 //printd(5, "deallocating temporary clob\n");
                 conn->checkerr(OCILobFreeTemporary(conn->svchp, conn->errhp, strlob), "OraBindNode::resetValue() "
                     "free temporary LOB", xsink);
             }
             lob_allocated = false;
+            lob_svchp = nullptr;
         }
         //printd(5, "freeing lob descriptor\n");
         OCIDescriptorFree(strlob, OCI_DTYPE_LOB);

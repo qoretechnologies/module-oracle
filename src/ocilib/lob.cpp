@@ -62,6 +62,8 @@
 
         lob->type   = type;
         lob->con    = con;
+        /* a temporary lob can be freed only on the session that made it */
+        lob->cxt    = con->cxt;
         lob->handle = handle;
         lob->offset = 1;
 
@@ -174,7 +176,9 @@ boolean OCI_API OCI_LobFree(OCI_Library *pOCILib, OCI_Lob *lob, ExceptionSink* x
 
     OCI_CHECK_OBJECT_FETCHED(lob, FALSE);
 
-    if (OCI_LobIsTemporary2(pOCILib, lob, xsink) == TRUE)
+    /* the temporary lobs of a lost session were released by the server, and cannot be freed, also not on a new
+       session of the connection */
+    if (!lob->con->session_lost && lob->cxt == lob->con->cxt && OCI_LobIsTemporary2(pOCILib, lob, xsink) == TRUE)
     {
         OCI_CALL2Q
         (

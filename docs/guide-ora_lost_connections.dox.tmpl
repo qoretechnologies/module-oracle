@@ -38,6 +38,9 @@
     with \c ORA-12609; the statement is not executed again, as it can have run on the server, and a transaction in
     progress is lost.
 
+    The temporary LOBs of bind values belong to the session that created them: the server releases them with a lost
+    session, and the driver frees them only in that session, never in the session that replaces it.
+
     @section ora_commit_outcome Commits with an Unknown Outcome
 
     If the server's answer to a call that can commit is lost, the server may have committed already.  Since version

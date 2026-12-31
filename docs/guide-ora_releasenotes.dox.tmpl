@@ -30,6 +30,9 @@
       committed were lost with the connection; before, the connection was made again without an error, and the next
       commit reported success (see @ref ora_aq_transactions)
       (<a href="https://github.com/qoretechnologies/qore/issues/9856">qore#9856</a>)
+    - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
+      not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
+      @ref ora_lost_connection_handling)
     - @ref Qore::Oracle::AQQueue::getMessage() "AQQueue::getMessage()" keeps its timeout if the connection is lost and
       made again in the call; before, it waited without a limit
 

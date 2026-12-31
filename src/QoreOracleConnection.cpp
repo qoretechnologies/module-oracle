@@ -476,6 +476,7 @@ QoreOracleConnection::QoreOracleConnection(Datasource &n_ds, ExceptionSink *xsin
    // fake the OCI_Connection
    ocilib_cn->err = errhp;
    ocilib_cn->cxt = svchp;
+   ocilib_cn->session_lost = lost;
    ocilib_cn->tinfs = OCI_ListCreate2(&ocilib, OCI_IPC_TYPE_INFO);
 
    ocilib_cn->svr = srvhp;                        // OCI server handle
@@ -790,7 +791,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
                 "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
         // Clearing array binds must not try to free temporary LOBs on the timed-out session.
-        lost = true;
+        setLost(true);
         if (owner_reconnects) {
             return false;
         }
@@ -817,7 +818,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             abortConnection(xsink);
             return false;
         }
-        lost = false;
+        setLost(false);
         clearWarnings();
         // close all statements and remove private data but leave datasource open
         ds.connectionRecovered(xsink);
@@ -843,7 +844,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
 
     // the session is gone: its resources (ex: temporary LOBs) were released by the server and cannot be freed
-    lost = true;
+    setLost(true);
     // the server can have executed the call before the connection was lost
     if (call) {
         call->setUnknown();
@@ -907,7 +908,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             return false;
         }
 
-        lost = false;
+        setLost(false);
 
         // clear warnings
         clearWarnings();
@@ -942,6 +943,14 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // free state completely and close the datasource
     abortConnection(xsink);
     return false;
+}
+
+void QoreOracleConnection::setLost(bool l) {
+    lost = l;
+    // the temporary LOBs of objects and collections (ocilib) ask the same
+    if (ocilib_cn) {
+        ocilib_cn->session_lost = l;
+    }
 }
 
 void QoreOracleConnection::resetStatements(ExceptionSink* xsink) {

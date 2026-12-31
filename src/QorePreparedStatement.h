@@ -199,6 +199,8 @@ public:
     OCIBind* bndp = nullptr;
 
     bool lob_allocated = false;
+    //! the service context of the session that made the temporary LOB (\a strlob)
+    const OCISvcCtx* lob_svchp = nullptr;
 
     // Variable indicator is used as a holder for QoreOracleStatement::bindByPos() indp argument
     // which holds information about NULLs in the bound/placeholder-ed value. See:

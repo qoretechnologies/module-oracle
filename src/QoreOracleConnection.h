@@ -397,6 +397,15 @@ public:
         return lost;
     }
 
+    //! returns true if \a session_svchp is the service context of the current session and it is not lost
+    /** a session resource (like a temporary LOB) can be freed only on the session that made it: every logon makes a
+        new service context and keeps the old ones until the connection is destroyed, so the address of a service
+        context names one session
+    */
+    DLLLOCAL bool isCurrentSession(const OCISvcCtx* session_svchp) const {
+        return !lost && session_svchp == svchp;
+    }
+
     //! A lost connection is neither closed nor made again by the call that finds it lost
     /** Set by an owner that keeps handles of the session (see AQQueuePriv): they must be freed before the connection
         is closed.  The owner checks isLost() before it uses the connection again.
@@ -1132,6 +1141,9 @@ protected:
 
     //! true if the object that made the connection closes it after a loss (see setOwnerReconnects())
     bool owner_reconnects = false;
+
+    //! sets \a lost, also in the ocilib connection
+    DLLLOCAL void setLost(bool l);
 
     //! frees the state of all registered statements; reset() deregisters each statement
     DLLLOCAL void resetStatements(ExceptionSink* xsink);
