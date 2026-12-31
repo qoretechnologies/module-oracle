@@ -168,6 +168,9 @@ protected:
 
     DLLLOCAL void clearPlaceholder(ExceptionSink* xsink);
 
+    //! frees the Oracle bind of the node (buffers, descriptors, temporary LOBs), but not its value
+    DLLLOCAL void freeBind(ExceptionSink* xsink);
+
     DLLLOCAL void setValue(QoreValue v, ExceptionSink* xsink) {
         value.discard(xsink);
         value = v.refSelf();

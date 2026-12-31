@@ -31,6 +31,8 @@
       commit reported success (see @ref ora_aq_transactions)
       (<a href="https://github.com/qoretechnologies/qore/issues/9856">qore#9856</a>)
     - a prepared statement whose bind failed is not executed until it is bound again (see @ref ora_failed_bind)
+    - a value or placeholder of a prepared statement that is bound again (ex: the values when
+      \c SQLStatement::bindPlaceholders() is called) frees its former temporary LOB and buffers first
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)

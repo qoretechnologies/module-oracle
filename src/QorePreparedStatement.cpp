@@ -178,6 +178,15 @@ void OraBindNode::clearPlaceholder(ExceptionSink* xsink) {
     }
 }
 
+void OraBindNode::freeBind(ExceptionSink* xsink) {
+    if (isValue()) {
+        resetValue(xsink);
+        return;
+    }
+    data.resetBind();
+    clearPlaceholder(xsink);
+}
+
 void OraBindNode::resetPlaceholder(ExceptionSink* xsink, bool free_name) {
     data.resetPlaceholder(free_name);
     clearPlaceholder(xsink);
@@ -227,6 +236,13 @@ int OraBindNode::bindDate(int pos, ExceptionSink* xsink) {
 void OraBindNode::bind(int pos, ExceptionSink* xsink) {
     //printd(5, "OBN::bind() pos: %d type: %s value: (%s)\n", pos, isValue() ? "value" : "placeholder",
     //  value.getTypeName());
+    // a node that is bound again (ex: by bindPlaceholders() after bindValues(), as all nodes are bound) frees its
+    // former bind first
+    freeBind(xsink);
+    if (*xsink) {
+        return;
+    }
+
     if (isValue()) {
         bindValue(xsink, pos, value);
         return;

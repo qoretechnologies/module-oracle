@@ -24,6 +24,7 @@ class OracleFailedBindTest inherits QUnit::Test {
         addTestCase("a failed bindValues() is not executed after bindPlaceholders()", \valuesThenPlaceholdersTest());
         addTestCase("a bind() that fails before the values are set is not executed after bindPlaceholders()",
             \bindBeforeValuesTest());
+        addTestCase("values bound again by bindPlaceholders()", \rebindTest());
         set_return_value(main());
     }
 
@@ -166,5 +167,21 @@ class OracleFailedBindTest inherits QUnit::Test {
         stmt.bindValues(large(7000));
         stmt.exec();
         assertEq(7000, stmt.getOutput().r, "bound again");
+    }
+
+    # bindPlaceholders() binds all nodes again: a temporary CLOB and an integer over 32 bits (bound as a string)
+    private rebindTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v) || '-' || %v; end;");
+        stmt.bindPlaceholders(Type::String);
+        stmt.bindValues(large(5000), 9999999999);
+        for (int i = 0; i < 3; ++i) {
+            stmt.exec();
+            assertEq("5000-9999999999", stmt.getOutput().r, sprintf("execution %d", i + 1));
+            stmt.bindPlaceholders(Type::String);
+        }
     }
 }
