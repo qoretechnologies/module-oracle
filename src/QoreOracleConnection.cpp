@@ -789,9 +789,9 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the receive timeout of the connection to the "
                 "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
+        // Clearing array binds must not try to free temporary LOBs on the timed-out session.
+        lost = true;
         if (owner_reconnects) {
-            // the session cannot be used again: it is not ended when the owner closes the connection
-            lost = true;
             return false;
         }
         clearStatements(nullptr, xsink);
@@ -817,6 +817,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             abortConnection(xsink);
             return false;
         }
+        lost = false;
         clearWarnings();
         // close all statements and remove private data but leave datasource open
         ds.connectionRecovered(xsink);

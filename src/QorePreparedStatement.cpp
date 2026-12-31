@@ -951,7 +951,8 @@ public:
             //printd(5, "DynamicArrayBindBinaryGenericLob::setupBindImpl() %lu/%lu: descr: %p p: %p len: %lu\n", ind,
             //    l->size(), lhvec[ind], b->getPtr(), b->size());
 
-            // write the buffer data into the CLOB
+            // writeLob() can call checkerr() -> handleError(), which can delete this bind during setup.
+            // On failure return immediately without accessing any members.
             if (conn->writeLob(lhvec[ind], ptr, size, true,
                 "DynamicArrayBindBinaryGenericLob::setupBindImpl() write LOB", xsink)) {
                 return -1;
