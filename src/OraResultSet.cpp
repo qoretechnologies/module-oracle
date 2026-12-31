@@ -315,7 +315,10 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                    return -1;
                 }
 
-                stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink);
+                // a define that finds the connection lost can end with the object freed or the columns deleted
+                if (stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink)) {
+                   return -1;
+                }
                 conn->checkerr(OCIDefineObject((OCIDefine *) w->defp,
                                                 conn->errhp,
                                                 w->buf.oraObj->typinf->tdo,
@@ -333,7 +336,10 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                 if (*xsink) {
                    return -1;
                 }
-                stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink);
+                // a define that finds the connection lost can end with the object freed or the columns deleted
+                if (stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink)) {
+                   return -1;
+                }
                 conn->checkerr(OCIDefineObject((OCIDefine *) w->defp,
                                                 conn->errhp,
                                                 w->buf.oraColl->typinf->tdo,

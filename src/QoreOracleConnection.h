@@ -293,8 +293,10 @@ public:
     size_t current_objects = 0;
     //! the objects and collections held by values of statements that use retired descriptions
     size_t retired_objects = 0;
-    //! the type descriptions of earlier sessions (see retireTypeDescriptions())
-    std::vector<OCI_TypeInfo*> retired_types;
+    //! the list items of the type descriptions of earlier sessions (see retireTypeDescriptions())
+    /** The items of the cache are kept, so that retiring needs no allocation.
+    */
+    OCI_Item* retired_types = nullptr;
 
     //! closes and frees the retired type descriptions
     DLLLOCAL void closeRetiredTypeDescriptions();
@@ -596,7 +598,7 @@ public:
     //! closes the retired type descriptions when no object of an earlier session is left (no call is in progress)
     DLLLOCAL void callEnded() {
         assert(!call_depth);
-        if (!retired_objects && !retired_types.empty()) {
+        if (!retired_objects && retired_types) {
             closeRetiredTypeDescriptions();
         }
     }

@@ -460,7 +460,9 @@ public:
 
         // bind as a string
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         assert(strvec.size() == l->size());
         //printd(5, "DynamicArrayBindString::setupBind() this: %p size: %d\n", this, (int)l->size());
@@ -479,7 +481,9 @@ public:
         alen_list.resize(bn.stmt.getArraySize());
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, DBI_DEFAULT_STR_LEN + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, DBI_DEFAULT_STR_LEN + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -587,10 +591,14 @@ public:
 
 #if defined(SQLT_BDOUBLE) && defined(USE_NEW_NUMERIC_TYPES)
         bn.dtype = SQLT_BDOUBLE;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #else
         bn.dtype = SQLT_FLT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #endif
 
         return 0;
@@ -684,7 +692,9 @@ public:
         }
 
         bn.dtype = QORE_SQLT_TIMESTAMP;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         //printd(5, "DynamicArrayBindDate::setupBind() this: %p size: %d\n", this, (int)l->size());
         return 0;
@@ -820,7 +830,9 @@ public:
 
         ub2 sqlt = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
         bn.dtype = sqlt;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -887,7 +899,9 @@ public:
         }
 
         bn.dtype = SQLT_INT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1002,7 +1016,9 @@ public:
         }
 
         bn.dtype = lob_type;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), lob_type, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), lob_type, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         //printd(5, "DynamicArrayBindBinaryBlob::setupBind() this: %p size: %d (%s)\n", this, (int)l->size(),
         //    lob_type == SQLT_BLOB ? "BLOB" : "CLOB");
@@ -1116,7 +1132,9 @@ public:
             bytes[it.index()].assign(static_cast<const char*>(b->getPtr()), b->size());
         }
         bn.dtype = SQLT_BIN;
-        bn.stmt.bindByPos(bn.bndp, pos, nullptr, width, SQLT_BIN, xsink, nullptr, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, nullptr, width, SQLT_BIN, xsink, nullptr, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return *xsink ? -1 : 0;
     }
 
@@ -1219,7 +1237,9 @@ public:
         ind_list[0] = -1;
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1245,7 +1265,9 @@ public:
         ind_list[0] = 0;
 
         bn.dtype = SQLT_INT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(int64), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(int64), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1272,10 +1294,14 @@ public:
 
 #if defined(SQLT_BDOUBLE) && defined(USE_NEW_NUMERIC_TYPES)
         bn.dtype = SQLT_BDOUBLE;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #else
         bn.dtype = SQLT_FLT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #endif
 
         return 0;
@@ -1305,7 +1331,9 @@ public:
         ind_list[0] = 0;
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, str->size() + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, str->size() + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1341,7 +1369,9 @@ public:
             return -1;
 
         bn.dtype = QORE_SQLT_TIMESTAMP;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1395,7 +1425,9 @@ public:
         }
 
         bn.dtype = sqlt;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -1426,7 +1458,9 @@ public:
             return -1;
         }
         bn.dtype = SQLT_VNU;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -1480,7 +1514,9 @@ public:
         }
 
         bn.dtype = SQLT_VNU;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -1494,7 +1530,9 @@ public:
         vec.assign(array_size, OCINumber{});
         len_list.assign(array_size, sizeof(OCINumber));
         bn.dtype = SQLT_VNU;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -1598,10 +1636,14 @@ public:
             }
 
             bn.dtype = SQLT_BLOB;
-            bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), SQLT_BLOB, xsink, 0, OCI_DATA_AT_EXEC);
+            if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), SQLT_BLOB, xsink, 0, OCI_DATA_AT_EXEC)) {
+                return -1;
+            }
         } else {
             bn.dtype = SQLT_BIN;
-            bn.stmt.bindByPos(bn.bndp, pos, 0, b->size(), SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC);
+            if (bn.stmt.bindByPos(bn.bndp, pos, 0, b->size(), SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC)) {
+                return -1;
+            }
         }
 
         return 0;
@@ -2066,7 +2108,10 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (*xsink || !buf.oraObj)
                 return;
 
-            stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator);
+            // a bind that finds the connection lost can end with the object freed or the node deleted
+            if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator)) {
+                return;
+            }
 
             // TODO/FIXME: Indicator variables would allow to handle IN/OUT parameters too
             conn->checkerr(OCIBindObject(bndp, conn->errhp, buf.oraObj->typinf->tdo, (void**)&buf.oraObj->handle, 0,
@@ -2081,7 +2126,10 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (*xsink || !buf.oraColl)
                 return;
 
-            stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator);
+            // a bind that finds the connection lost can end with the object freed or the node deleted
+            if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator)) {
+                return;
+            }
 
             // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections. It crashes with values
             // now.
@@ -2355,7 +2403,10 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (*xsink)
             return;
 
-        stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind);
+        // a bind that finds the connection lost can end with the object freed or the node deleted
+        if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind)) {
+            return;
+        }
 
         // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections OUT. Using it overrides all
         // values.
@@ -2394,7 +2445,10 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (*xsink)
             return;
 
-        stmt.bindByPos(bndp, pos,  0, 0, SQLT_NTY, xsink, &ind);
+        // a bind that finds the connection lost can end with the object freed or the node deleted
+        if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind)) {
+            return;
+        }
 
         // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections OUT. Using it overrides all
         // values.

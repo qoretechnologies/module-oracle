@@ -576,17 +576,18 @@ void QoreOracleConnection::retireTypeDescriptions() {
     OCI_List* list = ocilib_cn->tinfs;
     {
         AutoLocker al(list->mutex);
-        retired_types.reserve(retired_types.size() + list->count);
-        // the items of the list are freed; the descriptions are kept until no object can use them
-        OCI_Item* item = list->head;
-        while (item) {
-            OCI_Item* next = item->next;
-            retired_types.push_back(static_cast<OCI_TypeInfo*>(item->data));
-            OCI_MemFree(item);
-            item = next;
+        // the items of the list are put in front of the retired ones, which needs no allocation; the
+        // descriptions are kept until no object can use them
+        if (list->head) {
+            OCI_Item* last = list->head;
+            while (last->next) {
+                last = last->next;
+            }
+            last->next = retired_types;
+            retired_types = list->head;
+            list->head = nullptr;
+            list->count = 0;
         }
-        list->head = nullptr;
-        list->count = 0;
     }
     retired_objects += current_objects;
     current_objects = 0;
@@ -597,11 +598,16 @@ void QoreOracleConnection::retireTypeDescriptions() {
 }
 
 void QoreOracleConnection::closeRetiredTypeDescriptions() {
-    for (OCI_TypeInfo* i : retired_types) {
-        OCI_TypeInfoClose(i);
-        OCI_MemFree(i);
+    OCI_Item* item = retired_types;
+    retired_types = nullptr;
+    while (item) {
+        OCI_Item* next = item->next;
+        OCI_TypeInfo* typinf = static_cast<OCI_TypeInfo*>(item->data);
+        OCI_TypeInfoClose(typinf);
+        OCI_MemFree(typinf);
+        OCI_MemFree(item);
+        item = next;
     }
-    retired_types.clear();
 }
 
 void QoreOracleConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {
