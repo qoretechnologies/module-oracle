@@ -1061,7 +1061,7 @@ protected:
                 // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
                 // on a new session of the connection
                 if (lavec[i] && conn->isCurrentSession(lob_svchp)) {
-                    OCILobFreeTemporary(conn->svchp, conn->errhp, lhvec[i]);
+                    conn->freeTemporaryLob(lhvec[i]);
                 }
                 OCIDescriptorFree(lhvec[i], OCI_DTYPE_LOB);
             }
@@ -1561,7 +1561,7 @@ public:
                 // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
                 // on a new session of the connection
                 if (conn->isCurrentSession(lob_svchp)) {
-                    OCILobFreeTemporary(conn->svchp, conn->errhp, loc);
+                    conn->freeTemporaryLob(loc);
                 }
             }
             OCIDescriptorFree(loc, OCI_DTYPE_LOB);
@@ -2432,10 +2432,7 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
             // the temporary LOBs of a lost session were released by the server when the session ended and cannot be
             // freed, also not on a new session of the connection
             if (conn->isCurrentSession(lob_svchp)) {
-                // the result is not checked: an error here would be handled as a lost connection, which clears or
-                // resets the nodes of the statements of the connection while they are being reset; the next call on
-                // the connection finds a lost connection
-                OCILobFreeTemporary(conn->svchp, conn->errhp, strlob);
+                conn->freeTemporaryLob(strlob);
             }
             lob_allocated = false;
             lob_svchp = nullptr;

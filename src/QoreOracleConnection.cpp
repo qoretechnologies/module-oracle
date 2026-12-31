@@ -945,6 +945,24 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     return false;
 }
 
+void QoreOracleConnection::freeTemporaryLob(OCILobLocator* loc) {
+    if (OCILobFreeTemporary(svchp, errhp, loc) != OCI_ERROR) {
+        return;
+    }
+    sb4 code = 0;
+    text buf[512];
+    OCIErrorGet(errhp, 1, nullptr, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
+    if (code == 12609) {
+        detachOutOfStepSession();
+    }
+}
+
+void qore_oracle_session_out_of_step(void* usrdata) {
+    if (usrdata) {
+        static_cast<QoreOracleConnection*>(usrdata)->detachOutOfStepSession();
+    }
+}
+
 void QoreOracleConnection::setLost(bool l) {
     lost = l;
     // the temporary LOBs of objects and collections (ocilib) ask the same

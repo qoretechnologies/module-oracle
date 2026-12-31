@@ -406,6 +406,26 @@ public:
         return !lost && session_svchp == svchp;
     }
 
+    //! frees a temporary LOB of the current session without handling an error as a lost connection
+    /** It runs while the nodes of statements are cleared or reset, where the handling of a lost connection would
+        clear or reset them again.  ORA-12609 (the receive timeout) leaves the client and the server out of step on
+        the session: see detachOutOfStepSession().
+    */
+    DLLLOCAL void freeTemporaryLob(OCILobLocator* loc);
+
+    //! closes the network connection of a session whose client and server are out of step (ORA-12609)
+    /** No statement is touched and the server is not called: the detach makes no round trip.  The session counts as
+        lost, so that its temporary LOBs are not freed, and every later call that goes to the server fails with
+        ORA-03114, which is handled as a lost connection.
+    */
+    DLLLOCAL void detachOutOfStepSession() {
+        setLost(true);
+        if (server_attached) {
+            OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
+            server_attached = false;
+        }
+    }
+
     //! A lost connection is neither closed nor made again by the call that finds it lost
     /** Set by an owner that keeps handles of the session (see AQQueuePriv): they must be freed before the connection
         is closed.  The owner checks isLost() before it uses the connection again.
@@ -528,8 +548,11 @@ public:
         assert(svchp);
         if (ocilib_cn)
             clearCache();
-        OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
-        server_attached = false;
+        // the server can have been detached already (detachOutOfStepSession())
+        if (server_attached) {
+            OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
+            server_attached = false;
+        }
     }
 
     // clear cached objects

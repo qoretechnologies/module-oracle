@@ -188,6 +188,17 @@ boolean OCI_API OCI_LobFree(OCI_Library *pOCILib, OCI_Lob *lob, ExceptionSink* x
 
 	    xsink
         )
+        /* ORA-12609 (the receive timeout) leaves the client and the server out of step on the session */
+        if (res == FALSE)
+        {
+            sb4 code = 0;
+            text buf[16];
+            OCIErrorGet(lob->con->err, 1, NULL, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
+            if (code == 12609)
+            {
+                qore_oracle_session_out_of_step(lob->con->usrdata);
+            }
+        }
     }
 
     if (lob->hstate == OCI_OBJECT_ALLOCATED)
