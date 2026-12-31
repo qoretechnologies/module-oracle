@@ -377,12 +377,9 @@ public:
         str = nullptr;
 
         if (prepare(*ns, nullptr, false, xsink)) {
-            // a handle that holds no prepared and bound statement is freed, and the SQL text is kept, so that the
-            // next call prepares the statement again
-            if (stmthp) {
-                del();
-                stmthp = nullptr;
-            }
+            // a handle that holds no prepared and bound statement is freed with the bind handles of its nodes, and
+            // the SQL text and the values are kept, so that the next call prepares the statement again
+            clear(xsink);
             if (!str) {
                 str = ns.release();
             }
