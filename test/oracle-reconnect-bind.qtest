@@ -99,6 +99,7 @@ class OracleReconnectBindTest inherits QUnit::Test {
         addTestCase("an execution with values and placeholders after a lost connection", \execTest());
         addTestCase("a select with values after a lost connection", \selectTest());
         addTestCase("the output of another statement after a lost connection", \otherStatementTest());
+        addTestCase("a statement bound before a lost connection", \boundStatementTest());
         set_return_value(main());
     }
 
@@ -174,6 +175,33 @@ class OracleReconnectBindTest inherits QUnit::Test {
         other.bind(Type::String, "c", Type::Int, 3);
         other.exec();
         assertEq({"r": "cx", "n": 4}, other.getOutput(), "executed again");
+        ds.commit();
+    }
+
+    # a statement that was bound and not executed when another call made the connection again is prepared and bound
+    # again on the new one, when it is executed or bound again
+    private boundStatementTest() {
+        Datasource ds = openDb();
+        SQLStatement other(ds);
+        on_exit other.close();
+        other.prepare("begin :r := %v || 'x'; :n := %v + 1; end;");
+        other.bind(Type::String, "a", Type::Int, 1);
+        relay.drop();
+        # this call makes the connection again
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        other.exec();
+        assertEq({"r": "ax", "n": 2}, other.getOutput(), "executed with the values bound before");
+        ds.commit();
+
+        SQLStatement second(ds);
+        on_exit second.close();
+        second.prepare("begin :r := %v || 'y'; :n := %v + 2; end;");
+        second.bind(Type::String, "b", Type::Int, 2);
+        relay.drop();
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        second.bind(Type::String, "c", Type::Int, 3);
+        second.exec();
+        assertEq({"r": "cy", "n": 5}, second.getOutput(), "bound again");
         ds.commit();
     }
 

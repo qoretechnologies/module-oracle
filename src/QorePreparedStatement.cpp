@@ -2532,6 +2532,11 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         return -1;
     }
 
+    // prepared and bound again on the new session
+    if (freedByLostConnection() && rebindAbortedConnection(xsink)) {
+        return -1;
+    }
+
     // the output values of the execution before are released; a result set placeholder whose statement handle was
     // taken gets a new one
     output_ready = false;
@@ -2736,6 +2741,10 @@ int QorePreparedStatement::prepare(const QoreString& sql, const QoreListNode* ar
 }
 
 int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
+    // prepared again on the new session, which binds the nodes
+    if (freedByLostConnection()) {
+        return rebindAbortedConnection(xsink);
+    }
     // reset array_size before new bind. setArraySize uses the 1st value posted as main size
     if (array_size)
         array_size = 0;

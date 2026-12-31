@@ -361,6 +361,14 @@ public:
     // reset the query but does not clear the SQL string or saved args
     DLLLOCAL void clear(ExceptionSink* xsink);
 
+    //! returns true if a lost connection freed the statement handle and the new session has not prepared it
+    /** The handles of all statements of the connection are freed with it (clear()); a statement that was not
+        executed in the session (only prepared or bound) is prepared again before it is bound or executed
+    */
+    DLLLOCAL bool freedByLostConnection() const {
+        return !stmthp && str;
+    }
+
     // this function is called after the connection has been lost and reconnected to recreate the statement
     DLLLOCAL int rebindAbortedConnection(ExceptionSink* xsink) {
         assert(str);
