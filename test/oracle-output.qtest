@@ -26,6 +26,7 @@ class OracleOutputTest inherits QUnit::Test {
             \openStatementCommitTest());
         addTestCase("close and execution with result sets dropped and held", \resultSetLifetimeTest());
         addTestCase("a failed read of a result set", \failedReadTest());
+        addTestCase("array outputs read twice", \arrayReadTwiceTest());
         set_return_value(main());
     }
 
@@ -325,5 +326,33 @@ class OracleOutputTest inherits QUnit::Test {
         stmt.exec();
         assertEq({"v": (1,)}, stmt.getOutput().r);
         assertEq({"v": (1,)}, stmt.getOutput().r, "second read");
+    }
+
+    private arrayReadTwiceTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string table = sprintf("QORE_OUT_ARR_%d", getpid());
+        ds.exec("create table " + table + " (id number generated always as identity, a varchar2(20), n number)");
+        on_exit {
+            ds.rollback();
+            ds.exec("drop table " + table + " purge");
+        }
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("insert into " + table + " (a, n) values (%v, %v) returning a, n, id into :a, :n, :id");
+        stmt.execArgs((("x", "yy", "zzz"), (1.5n, 2.25n, 3n), Type::String, Type::Number, Type::Int));
+        hash<auto> h = stmt.getOutput();
+        assertEq(("x", "yy", "zzz"), h.a);
+        assertEq((1.5n, 2.25n, 3), h.n);
+        assertEq(3, h.id.size());
+        assertEq(h, stmt.getOutput(), "second read");
+        assertEq(h, stmt.getOutputRows(), "rows read");
+        # executed again without a bind: the same values, new ids
+        stmt.exec();
+        hash<auto> h2 = stmt.getOutput();
+        assertEq(h.a, h2.a);
+        assertEq(h.n, h2.n);
+        assertNeq(h.id, h2.id);
+        assertEq(h2, stmt.getOutput(), "second read after the second execution");
     }
 }

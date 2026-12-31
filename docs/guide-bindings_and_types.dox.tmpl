@@ -65,7 +65,8 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
     including the same result set data of a \c "hash" placeholder, except the result set of a \c "resultset"
     placeholder, which is given to the first read only (as an \c SQLStatement object that belongs to the caller); a
     further read raises a \c DBI:ORACLE:OUTPUT-ERROR exception until the next execution, as does a further read of a
-    placeholder whose output value could not be read.
+    placeholder whose output value could not be read.  When a read fails at a placeholder, the result sets that the read
+    took before it count as taken.
 
     An in/out placeholder that is executed again without a new bind sends the output value of the execution before as
     its input value (ex: \c NULL, if the execution before gave it no value).
