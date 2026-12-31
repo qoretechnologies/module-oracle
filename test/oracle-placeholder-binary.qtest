@@ -1,0 +1,64 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+#
+# in/out placeholders of type "binary" and "blob" with an input value
+#
+# needs QORE_DB_CONNSTR_ORACLE
+
+%requires QUnit
+%requires oracle
+%exec-class OraclePlaceholderBinaryTest
+
+class OraclePlaceholderBinaryTest inherits QUnit::Test {
+    constructor() : QUnit::Test("Oracle in/out binary placeholders", "1.0", \ARGV) {
+        addTestCase("an in/out binary placeholder with a value", \binaryTest());
+        addTestCase("an in/out BLOB placeholder with a value", \blobTest());
+        set_return_value(main());
+    }
+
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_ORACLE;
+        if (!target) {
+            testSkip("Oracle test database required");
+        }
+        return new Datasource(target);
+    }
+
+    private string makeProc(Datasource ds, string name, string arg_type, string body) {
+        string proc = sprintf("%s_%d", name, getpid());
+        ds.exec("create or replace procedure " + proc + " (v in out " + arg_type + ") is begin " + body + " end;");
+        return proc;
+    }
+
+    private dropProc(string proc) {
+        Datasource admin(ENV.QORE_DB_CONNSTR_ORACLE);
+        admin.exec("drop procedure " + proc);
+        admin.commit();
+    }
+
+    private binaryTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string proc = makeProc(ds, "P_PHBIN", "raw", "v := utl_raw.concat(v, hextoraw('FF'));");
+        on_exit dropProc(proc);
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin " + proc + "(:v); end;");
+        stmt.bindPlaceholders({"type": "binary", "value": <0102>});
+        stmt.exec();
+        assertEq(<0102ff>, stmt.getOutput().v, "binary value");
+        stmt.bindPlaceholders({"type": "binary", "value": "AB"});
+        stmt.exec();
+        assertEq(<4142ff>, stmt.getOutput().v, "string value");
+        assertEq(<0304ff>, ds.exec("begin " + proc + "(:v); end;", {"type": "binary", "value": <0304>}).v,
+            "Datasource::exec()");
+    }
+
+    private blobTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        string proc = makeProc(ds, "P_PHBLOB", "blob", "v := utl_raw.concat(dbms_lob.substr(v), hextoraw('EE'));");
+        on_exit dropProc(proc);
+        assertEq(<0506ee>, ds.exec("begin " + proc + "(:v); end;", {"type": "blob", "value": <0506>}).v);
+    }
+}

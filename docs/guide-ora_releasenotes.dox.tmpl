@@ -34,6 +34,8 @@
     - a value or placeholder of a prepared statement that is bound again (ex: the values when
       \c SQLStatement::bindPlaceholders() is called) frees its former temporary LOB and buffers first
     - a placeholder bound again has only the value given to the new bind (none if it is given without a value)
+    - an in/out placeholder of type \c "binary" or \c "blob" with an input value is bound with room for its output
+      value
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)

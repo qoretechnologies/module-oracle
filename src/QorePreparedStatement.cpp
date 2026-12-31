@@ -284,18 +284,8 @@ void OraBindNode::bind(int pos, ExceptionSink* xsink) {
             DateTimeNodeValueHelper tmp(value);
             bindValue(xsink, pos, *tmp, false);
         } else if (data.isType("binary") || data.isType("blob")) {
-            if (value.getType() == NT_BINARY)
-                bindValue(xsink, pos, value, false);
-            else {
-                QoreStringNodeValueHelper tmp(value);
-                if (!tmp->empty()) {
-                    SimpleRefHolder<BinaryNode> bt(new BinaryNode((void*)tmp->c_str(), tmp->size()));
-                    bindValue(xsink, pos, *bt, false);
-                }
-                else {
-                    bindPlaceholder(pos, xsink);
-                }
-            }
+            // an in/out binary value is bound in an OCIRaw buffer with room for the output, as it is read and freed
+            bindBinaryPlaceholder(pos, xsink);
         } else if (data.isType("integer")) {
             if (value.getType() == NT_INT)
                 bindValue(xsink, pos, value, false);
@@ -2085,6 +2075,66 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
     xsink->raiseException("ORACLE-BIND-VALUE-ERROR", "type '%s' is not supported for SQL binding", v.getTypeName());
 }
 
+void OraBindNode::bindBinaryPlaceholder(int pos, ExceptionSink* xsink) {
+    QoreOracleConnection* conn = stmt.getData();
+
+    dtype = SQLT_LVB;
+    buf.ptr = 0;
+
+    if (value) {
+        if (value.getType() == NT_BINARY) {
+            const BinaryNode* bin = value.get<const BinaryNode>();
+            // if too big, raise an exception (not likely to happen)
+            if (bin->size() > 0x7fffffff) {
+                xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
+                    "too big to bind as a long binary value, maximum size is %d bytes", bin->size(), 0x7fffffff);
+                return;
+            }
+            size_t size = bin->size() + sizeof(int);
+            if (ORA_RAW_SIZE > size)
+                size = ORA_RAW_SIZE;
+
+            data.ph_maxsize = size;
+
+            if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)bin->getPtr(), bin->size(),
+                (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value", xsink)) {
+                return;
+            }
+        } else {
+            QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
+            if (*xsink)
+                return;
+            // if too big, raise an exception (not likely to happen)
+            if (str->strlen() > 0x7fffffff) {
+                xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
+                    "too big to bind as a long binary value, maximum size is %d bytes", str->strlen(),
+                    0x7fffffff);
+                return;
+            }
+            size_t size = str->strlen() + sizeof(int);
+            if (ORA_RAW_SIZE > size)
+                size = ORA_RAW_SIZE;
+
+            data.ph_maxsize = size;
+
+            if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)str->c_str(), str->strlen(),
+                (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value from string", xsink)) {
+                return;
+            }
+        }
+    } else {
+        data.ph_maxsize = ORA_RAW_SIZE;
+        buf.ptr = 0;
+
+        if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, ORA_RAW_SIZE, (OCIRaw**)&buf.ptr),
+            "OraBindNode::bindPlaceholder() setup binary placeholder", xsink)) {
+            return;
+        }
+    }
+
+    stmt.bindByPos(bndp, pos, buf.ptr, ORA_RAW_SIZE, SQLT_LVB, xsink, &ind);
+}
+
 void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
     QoreOracleConnection* conn = stmt.getData();
 
@@ -2172,61 +2222,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (bindDate(pos, xsink))
             return;
     } else if (data.isType("binary")) {
-        dtype = SQLT_LVB;
-        buf.ptr = 0;
-
-        if (value) {
-            if (value.getType() == NT_BINARY) {
-                const BinaryNode* bin = value.get<const BinaryNode>();
-                // if too big, raise an exception (not likely to happen)
-                if (bin->size() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                        "too big to bind as a long binary value, maximum size is %d bytes", bin->size(), 0x7fffffff);
-                    return;
-                }
-                size_t size = bin->size() + sizeof(int);
-                if (ORA_RAW_SIZE > size)
-                    size = ORA_RAW_SIZE;
-
-                data.ph_maxsize = size;
-
-                if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)bin->getPtr(), bin->size(),
-                    (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value", xsink)) {
-                    return;
-                }
-            } else {
-                QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
-                if (*xsink)
-                    return;
-                // if too big, raise an exception (not likely to happen)
-                if (str->strlen() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                        "too big to bind as a long binary value, maximum size is %d bytes", str->strlen(),
-                        0x7fffffff);
-                    return;
-                }
-                size_t size = str->strlen() + sizeof(int);
-                if (ORA_RAW_SIZE > size)
-                    size = ORA_RAW_SIZE;
-
-                data.ph_maxsize = size;
-
-                if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)str->c_str(), str->strlen(),
-                    (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value from string", xsink)) {
-                    return;
-                }
-            }
-        } else {
-            data.ph_maxsize = ORA_RAW_SIZE;
-            buf.ptr = 0;
-
-            if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, ORA_RAW_SIZE, (OCIRaw**)&buf.ptr),
-                "OraBindNode::bindPlaceholder() setup binary placeholder", xsink)) {
-                return;
-            }
-        }
-
-        stmt.bindByPos(bndp, pos, buf.ptr, ORA_RAW_SIZE, SQLT_LVB, xsink, &ind);
+        bindBinaryPlaceholder(pos, xsink);
     } else if (data.isType("clob")) {
         dtype = SQLT_CLOB;
         buf.ptr = NULL;

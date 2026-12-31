@@ -192,6 +192,8 @@ protected:
 
     DLLLOCAL void bindValue(ExceptionSink* xsink, int pos, QoreValue v, bool in_only = true);
     DLLLOCAL void bindPlaceholder(int pos, ExceptionSink* xsink);
+    //! binds a binary placeholder (with its input value, if any) in an OCIRaw buffer
+    DLLLOCAL void bindBinaryPlaceholder(int pos, ExceptionSink* xsink);
     DLLLOCAL int bindDate(int pos, ExceptionSink* xsink);
 
 public:
