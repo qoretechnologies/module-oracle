@@ -2432,9 +2432,10 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
             // the temporary LOBs of a lost session were released by the server when the session ended and cannot be
             // freed, also not on a new session of the connection
             if (conn->isCurrentSession(lob_svchp)) {
-                //printd(5, "deallocating temporary clob\n");
-                conn->checkerr(OCILobFreeTemporary(conn->svchp, conn->errhp, strlob), "OraBindNode::resetValue() "
-                    "free temporary LOB", xsink);
+                // the result is not checked: an error here would be handled as a lost connection, which clears or
+                // resets the nodes of the statements of the connection while they are being reset; the next call on
+                // the connection finds a lost connection
+                OCILobFreeTemporary(conn->svchp, conn->errhp, strlob);
             }
             lob_allocated = false;
             lob_svchp = nullptr;
