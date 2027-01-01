@@ -292,7 +292,7 @@ boolean OCI_API OCI_IntervalGetYearMonth(OCI_Interval *itv, int *year, int *mont
 */
 boolean OCI_API OCI_IntervalGetYearMonth2(OCI_Library *pOCILib, OCI_Interval *itv, int *year, int *month, ExceptionSink* xsink)
 {
-    boolean res = FALSE;
+    boolean res = TRUE;
 
     OCI_CHECK_PTR(pOCILib, OCI_IPC_INTERVAL, itv, FALSE);
     OCI_CHECK_PTR(pOCILib, OCI_IPC_INT, year,  FALSE);

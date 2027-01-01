@@ -1159,6 +1159,13 @@ public:
         return new QoreStringNode(version_buf);
     }
 
+    //! returns true if the locator has no LOB: the value of EMPTY_BLOB() or EMPTY_CLOB() in a query, which cannot be
+    //! read
+    /** @param lobp the locator
+        @param csfrm set to the character set form of the LOB
+    */
+    DLLLOCAL bool isEmptyLob(OCILobLocator* lobp, ub1& csfrm);
+
     DLLLOCAL BinaryNode *readBlob(OCILobLocator *lobp, ExceptionSink* xsink,
             uint64_t* remaining_bytes = nullptr, int64 max_limit = 0);
     DLLLOCAL QoreStringNode *readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink* xsink,

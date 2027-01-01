@@ -1425,12 +1425,28 @@ DateTimeNode* QoreOracleConnection::getTimestamp(bool get_tz, OCIDateTime *odt, 
     return DateTimeNode::makeAbsolute(zone, year, month, day, hour, minute, second, ns / 1000);
 }
 
+bool QoreOracleConnection::isEmptyLob(OCILobLocator* lobp, ub1& csfrm) {
+    csfrm = SQLCS_IMPLICIT;
+    // this call does not contact the server; it fails for the value of EMPTY_BLOB() and EMPTY_CLOB()
+    if (OCILobCharSetForm(*env, errhp, lobp, &csfrm) == OCI_SUCCESS) {
+        return false;
+    }
+    csfrm = SQLCS_IMPLICIT;
+    ub4 len = 0;
+    return OCILobGetLength(svchp, errhp, lobp, &len) == OCI_SUCCESS && !len;
+}
+
 BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *xsink,
         uint64_t* remaining_bytes, int64 max_limit) {
     // check for interrupt before LOB read
     if (qore_check_cancel(xsink)) {
         return nullptr;
     }
+    ub1 csfrm;
+    if (isEmptyLob(lobp, csfrm)) {
+        return new BinaryNode;
+    }
+
     // retrieve *LOB data
     void *dbuf = malloc(LOB_BLOCK_SIZE);
     if (!dbuf) {
@@ -1472,6 +1488,12 @@ QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEn
     if (qore_check_cancel(xsink)) {
         return nullptr;
     }
+    // an NCLOB is read with the character set form of its locator
+    ub1 csfrm;
+    if (isEmptyLob(lobp, csfrm)) {
+        return new QoreStringNode(enc);
+    }
+
     void *dbuf = malloc(LOB_BLOCK_SIZE);
     if (!dbuf) {
         xsink->outOfMemory();
@@ -1489,7 +1511,8 @@ QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEn
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
         cancelled = cancel_helper.checkCancel(xsink, "reading Oracle CLOB");
         if (!cancelled) {
-            rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readClobCallback, (ub2)charsetid, 0);
+            rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readClobCallback, (ub2)charsetid,
+                csfrm);
         }
     }
     if (cancelled) {
