@@ -1,0 +1,251 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%requires oracle
+
+%exec-class OracleNumberLocaleTest
+
+class OracleNumberLocaleTest inherits QUnit::Test {
+    private {
+        *string connstr;
+    }
+
+    constructor() : QUnit::Test("OracleNumberLocaleTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE;
+        addTestCase("fetch NUMBER independent of NLS_NUMERIC_CHARACTERS (optimal, numeric, string)",
+            \fetchLocaleIndependentTest());
+        addTestCase("bind single NUMBER independent of NLS_NUMERIC_CHARACTERS",
+            \bindSingleLocaleIndependentTest());
+        addTestCase("bind NUMBER list and scalar-in-list independent of NLS_NUMERIC_CHARACTERS",
+            \bindListLocaleIndependentTest());
+        addTestCase("PL/SQL NUMBER output placeholder independent of NLS_NUMERIC_CHARACTERS",
+            \bindPlaceholderLocaleIndependentTest());
+        addTestCase("preserve full 38-digit precision and extreme exponents",
+            \fullPrecisionTest());
+        addTestCase("collection of NUMBER preserves 38 digits, fractions, and NULL under comma NLS",
+            \collectionNumberTest());
+        addTestCase("reject NaN, Inf, and out-of-range NUMBER binds",
+            \negativeBindTest());
+        set_return_value(main());
+    }
+
+    private Datasource getDs(*hash<auto> opts) {
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_ORACLE not set");
+        }
+        Datasource ds(connstr);
+        if (opts) {
+            foreach string k in (keys opts) {
+                ds.setOption(k, opts{k});
+            }
+        }
+        return ds;
+    }
+
+    private fetchLocaleIndependentTest() {
+        foreach string nls in ((",.", ", ", ".,")) {
+            # Optimal mode (default)
+            {
+                Datasource ds = getDs({"optimal-numbers": True});
+                on_exit ds.rollback();
+                ds.exec("alter session set nls_numeric_characters = '" + nls + "'");
+                hash<auto> r = ds.selectRow(
+                    "select 0 as z, 42 as i, -42 as ni, 123456.789 as f, "
+                    "-0.00012345678901234567890123456789 as small_neg, "
+                    "12345678901234567890123456789012345678 as big38 from dual"
+                );
+                assertEq(0, r.z, "nls=" + nls);
+                assertEq(42, r.i, "nls=" + nls);
+                assertEq(-42, r.ni, "nls=" + nls);
+                assertEq(123456.789n, r.f, "nls=" + nls);
+                assertEq(-0.00012345678901234567890123456789n, r.small_neg, "nls=" + nls);
+                assertEq(12345678901234567890123456789012345678n, r.big38, "nls=" + nls);
+            }
+            # Numeric mode
+            {
+                Datasource ds = getDs({"numeric-numbers": True});
+                on_exit ds.rollback();
+                ds.exec("alter session set nls_numeric_characters = '" + nls + "'");
+                hash<auto> r = ds.selectRow("select 123.45 as n, -0.5 as neg from dual");
+                assertEq("number", r.n.type());
+                assertEq(123.45n, r.n, "numeric nls=" + nls);
+                assertEq(-0.5n, r.neg, "numeric nls=" + nls);
+            }
+            # String mode
+            {
+                Datasource ds = getDs({"string-numbers": True});
+                on_exit ds.rollback();
+                ds.exec("alter session set nls_numeric_characters = '" + nls + "'");
+                hash<auto> r = ds.selectRow("select 123.45 as n, -0.5 as neg, 0 as z from dual");
+                assertEq("string", r.n.type());
+                assertEq("123.45", r.n, "string nls=" + nls);
+                assertEq("-0.5", r.neg, "string nls=" + nls);
+                assertEq("0", r.z, "string nls=" + nls);
+            }
+        }
+    }
+
+    private bindSingleLocaleIndependentTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        list<number> vals = (
+            0n,
+            1n,
+            -1n,
+            123.45n,
+            -123.45n,
+            0.000001n,
+            -0.000001n,
+            12345678901234567890123456789012345678n,
+            -12345678901234567890123456789012345678n,
+            1.2345678901234567890123456789012345678n,
+        );
+        foreach number v in (vals) {
+            hash<auto> r = ds.selectRow("select %v as v, %v + 1 as plus1 from dual", v, v);
+            assertEq(v, number(r.v), sprintf("roundtrip %y under comma NLS", v));
+            assertEq(v + 1n, number(r.plus1), sprintf("arithmetic %y under comma NLS", v));
+        }
+    }
+
+    private bindListLocaleIndependentTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        string tbl = "t_num376_" + getpid();
+        ds.exec("create global temporary table " + tbl + " (id number, val number, tag number) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+
+        list<auto> ids = (1, 2, 3, 4, 5);
+        list<auto> vals = (123.45n, -678.90123456789n, NULL, 0n, 12345678901234567890123456789012345678n);
+        number scalar_tag = 99.95n;
+        ds.exec("insert into " + tbl + " values (%v, %v, %v)", ids, vals, scalar_tag);
+
+        hash<auto> rows = ds.select("select id, val, tag from " + tbl + " order by id");
+        assertEq(ids, rows.id);
+        assertEq(123.45n, rows.val[0]);
+        assertEq(-678.90123456789n, rows.val[1]);
+        assertEq(NULL, rows.val[2]);
+        assertEq(0, rows.val[3]);
+        assertEq(12345678901234567890123456789012345678n, rows.val[4]);
+        assertEq((99.95n, 99.95n, 99.95n, 99.95n, 99.95n), rows.tag);
+    }
+
+    private bindPlaceholderLocaleIndependentTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        hash<auto> r = ds.exec("begin :out := %v + 0.55; end;",
+            Type::Number, 123.45n);
+        assertEq(124, r.out);
+
+        hash<auto> r2 = ds.exec("begin :out := -12345.6789; end;",
+            Type::Number);
+        assertEq(-12345.6789n, r2.out);
+    }
+
+    private fullPrecisionTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        number n38 = 99999999999999999999999999999999999999n;
+        number n38_neg = -99999999999999999999999999999999999999n;
+        number big_exp = 1.234567890123456789e+100n;
+        number small_exp = 1.234567890123456789e-100n;
+        number small_neg_exp = -1.234567890123456789e-100n;
+
+        hash<auto> r = ds.selectRow(
+            "select %v as a, %v as b, %v as c, %v as d, %v as e from dual",
+            n38, n38_neg, big_exp, small_exp, small_neg_exp
+        );
+        assertEq(n38, r.a);
+        assertEq(n38_neg, r.b);
+        assertEq(big_exp, r.c);
+        assertEq(small_exp, r.d);
+        assertEq(small_neg_exp, r.e);
+
+        # Single-significant-digit scientific values in optimal-numbers mode (must return number, not truncated int)
+        list<number> sci_vals = (
+            1e-7n, -5e-8n, 1e+40n, 1e+100n, -1e-100n,
+            1e-130n, -1e-130n, 1e+125n, -1e+125n, 9e+125n,
+        );
+        foreach number sv in (sci_vals) {
+            hash<auto> sr = ds.selectRow("select %v as v from dual", sv);
+            assertEq("number", sr.v.type(), sprintf("optimal type for %y", sv));
+            assertEq(sv, sr.v, sprintf("optimal value for %y", sv));
+        }
+    }
+
+    private collectionNumberTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        ds.exec("alter session set nls_numeric_characters = ',.'");
+
+        string tname = "t_num_coll376_" + getpid();
+        ds.exec("create or replace type " + tname + " as table of number");
+        on_exit {
+            try {
+                ds.exec("drop type " + tname + " force");
+            } catch () {
+            }
+        }
+
+        number n38 = 12345678901234567890123456789012345678n;
+        number frac = 12345.67890123456789n;
+        number neg_frac = -0.000123456789n;
+        list<auto> expected = (n38, frac, neg_frac, NULL, 0);
+
+        # Fetch collection constructed in SQL
+        hash<auto> r = ds.selectRow(
+            "select " + tname + "(12345678901234567890123456789012345678, "
+            "12345.67890123456789, -0.000123456789, null, 0) as c from dual"
+        );
+        assertEq(expected, r.c);
+
+        # Bind collection of arbitrary-precision numbers and read it back
+        hash<auto> r2 = ds.selectRow("select %v as c from dual",
+            bindOracleCollection(tname, (n38, frac, neg_frac, NULL, 0n)));
+        assertEq(expected, r2.c);
+    }
+
+    private negativeBindTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", @nan@n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", @inf@n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", -@inf@n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", 1e126n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", 1e200n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", 1e-131n));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", -1e-200n));
+
+        # Array binds also reject NaN and Inf cleanly
+        string tbl = "t_num376_neg_" + getpid();
+        ds.exec("create global temporary table " + tbl + " (id number, val number) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.exec(),
+            ("insert into " + tbl + " values (%v, %v)", (1, 2), (1n, @nan@n)));
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.exec(),
+            ("insert into " + tbl + " values (%v, %v)", (1, 2), (1n, @inf@n)));
+    }
+}

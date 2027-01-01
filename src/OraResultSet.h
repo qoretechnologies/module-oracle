@@ -55,7 +55,7 @@ public:
         // printf("DLLLOCAL void del(Datasource *ds, ExceptionSink *xsink)\n");
         if (defp) {
             OraColumnValue::del(xsink);
-            OCIHandleFree(defp, OCI_HTYPE_DEFINE);
+            // the define handle belongs to the statement handle, which frees it
             defp = nullptr;
         }
     }

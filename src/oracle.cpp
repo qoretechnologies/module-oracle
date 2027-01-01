@@ -94,6 +94,15 @@ DLLLOCAL QoreValue aq_dbg_notify_tokens(const QoreListNode* args, RuntimeConfig&
 //! builds only
 DLLLOCAL QoreValue aq_dbg_notify_at_exit(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
 
+//! Qore::Oracle::dbg_set_failover_enabled(bool enabled): connections count as having Transparent Application Failover,
+//! as if the database service had turned it on; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+//! Qore::Oracle::dbg_set_changed_targets(int change): the destinations of a connection have changed after they were
+//! checked: 1: the last one is gone, 2: the first has another port; 3: the thread is cancelled before the check of the
+//! connected address; 0: no change; DEBUG builds only
+DLLLOCAL QoreValue ora_dbg_set_changed_targets(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
+#endif
 //! Qore::Oracle::dbg_oci_check_status(int status, *string who): handles an OCI status as checkerr() does for the
 //! statuses that need no connection (QoreOracleConnection::checkStatus()), and returns its result; DEBUG builds only
 DLLLOCAL QoreValue ora_dbg_oci_check_status(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink);
@@ -640,6 +649,12 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
       bigIntTypeInfo, 0);
    OraNS.addBuiltinVariant("dbg_aq_notify", aq_dbg_notify, QCF_NO_FLAGS, QDOM_THREAD_CONTROL,
       bigIntTypeInfo, 1, listTypeInfo, QORE_PARAM_NO_ARG, "queues");
+   OraNS.addBuiltinVariant("dbg_set_failover_enabled", ora_dbg_set_failover_enabled, QCF_NO_FLAGS, QDOM_DATABASE,
+      nothingTypeInfo, 1, boolTypeInfo, QORE_PARAM_NO_ARG, "enabled");
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+   OraNS.addBuiltinVariant("dbg_set_changed_targets", ora_dbg_set_changed_targets, QCF_NO_FLAGS, QDOM_DATABASE,
+      nothingTypeInfo, 1, bigIntTypeInfo, QORE_PARAM_NO_ARG, "change");
+#endif
    OraNS.addBuiltinVariant("dbg_oci_check_status", ora_dbg_oci_check_status, QCF_NO_FLAGS, QDOM_DATABASE,
       bigIntTypeInfo, 2, bigIntTypeInfo, QORE_PARAM_NO_ARG, "status", stringOrNothingTypeInfo, QORE_PARAM_NO_ARG,
       "who");
@@ -730,6 +745,7 @@ static void oracle_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink)
    register_plain_option(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
 
    register_plain_option(ORACLE_OPT_RECV_TIMEOUT, "the Oracle Net receive timeout of the connection in milliseconds: a call that waits longer than this for data from the server ends with ORA-12609, and the connection is closed; 0 (the default) means no timeout; see the oracle_cancellation section of the driver documentation", bigIntTypeInfo);
+   register_plain_option(ORACLE_OPT_MAX_RESPONSE_SIZE, "maximum result size in bytes for a single Oracle query (0 = no limit, default: 0); counts server payload bytes plus 8 bytes per cell while rows and LOB chunks arrive", bigIntTypeInfo);
 
    DBID_ORACLE = DBI.registerDriver("oracle", methods, dbi_oracle_caps);
 

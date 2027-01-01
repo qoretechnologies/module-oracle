@@ -1,11 +1,13 @@
 oracle module for Qore
 
-Requires qore 0.8.12.10+ and oracle 9i+ headers and libraries to build in order to
+Requires qore 3.0+ and oracle 9i+ headers and libraries to build in order to
 support the maximum feature set (oracle instant client is also supporteed - see
 BUILD AND INSTALL below)
 
 The "oracle" DBI driver is stable and has been extensively tested.
 *) transaction management is supported
+*) transaction commits (and direct-path load finishes) check for interrupts before
+   sending and are not cancelled once in flight
 *) automatic transparent character set conversion is supported when necessary
 *) threading support
 *) it's possible to call functions and procedures

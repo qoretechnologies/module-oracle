@@ -34,6 +34,13 @@
 
 #include "ocilib_internal.h"
 
+/* the size of a buffer that holds the largest message of the Oracle client */
+#ifdef OCI_ERROR_MAXMSG_SIZE2
+#define OCI_LOB_ERROR_MSG_SIZE OCI_ERROR_MAXMSG_SIZE2
+#else
+#define OCI_LOB_ERROR_MSG_SIZE 3072
+#endif
+
 /* ************************************************************************ *
  *                             PRIVATE FUNCTIONS
  * ************************************************************************ */
@@ -62,6 +69,8 @@
 
         lob->type   = type;
         lob->con    = con;
+        /* a temporary lob can be freed only on the session that made it */
+        lob->cxt    = con->cxt;
         lob->handle = handle;
         lob->offset = 1;
 
@@ -174,7 +183,9 @@ boolean OCI_API OCI_LobFree(OCI_Library *pOCILib, OCI_Lob *lob, ExceptionSink* x
 
     OCI_CHECK_OBJECT_FETCHED(lob, FALSE);
 
-    if (OCI_LobIsTemporary2(pOCILib, lob, xsink) == TRUE)
+    /* the temporary lobs of a lost session were released by the server, and cannot be freed, also not on a new
+       session of the connection */
+    if (!lob->con->session_lost && lob->cxt == lob->con->cxt && OCI_LobIsTemporary2(pOCILib, lob, xsink) == TRUE)
     {
         OCI_CALL2Q
         (
@@ -184,6 +195,18 @@ boolean OCI_API OCI_LobFree(OCI_Library *pOCILib, OCI_Lob *lob, ExceptionSink* x
 
 	    xsink
         )
+        /* ORA-12609 (the receive timeout) leaves the client and the server out of step on the session */
+        if (res == FALSE)
+        {
+            sb4 code = 0;
+            /* the buffer holds the whole message, so that the code is surely returned */
+            text buf[OCI_LOB_ERROR_MSG_SIZE];
+            OCIErrorGet(lob->con->err, 1, NULL, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
+            if (code == 12609)
+            {
+                qore_oracle_session_out_of_step(lob->con->usrdata);
+            }
+        }
     }
 
     if (lob->hstate == OCI_OBJECT_ALLOCATED)

@@ -4,6 +4,20 @@
 
     @tableofcontents
 
+    @section oracle_response_size Result Size Limit (\c max_response_size)
+
+    The \c "max_response_size" option (non-negative integer, default: \c 0, meaning no limit; negative or non-integer
+    values raise \c ORACLE-OPTION-ERROR) limits the size in bytes of a single Oracle query result:
+    - Counting: server payload bytes plus 8 bytes per cell as rows, nested \c CURSOR() result sets, Oracle object and
+      collection attributes/elements, and LOB chunks arrive, matching the \c pgsql driver.
+    - When \c 0 (the default), no limit is enforced and queries run with no additional overhead.
+    - For \c BLOB and \c CLOB columns, the limit is checked inside the streaming \c OCILobRead() callbacks before
+      appending each chunk, also for LOB attributes and elements inside Oracle objects and collections,
+      aborting immediately if it would exceed \c max_response_size and raising \c DBI:ORACLE:RESPONSE-SIZE-ERROR
+      naming \c max_response_size and the limit.
+    - Note that legacy \c LONG and \c LONG \c RAW column values are read completely into memory by OCI piecewise fetch
+      before being counted against \c max_response_size, and PL/SQL array output bind values are not counted.
+
     @section oracle_connect_timeouts Connection establishment
 
     Configure Oracle Net timeouts in the connect descriptor used as the datasource's database name:
@@ -24,8 +38,13 @@
     @section oracle_cancellation Cancelling statements: out-of-band break
 
     When the thread running a statement is cancelled, or its %Program or sandbox is interrupted, the driver
-    cancels the statement with \c OCIBreak(), and the call raises \c ORA-01013.  What happens then depends on
-    Oracle Net's break mode and on the network between the client and the server:
+    cancels the statement with \c OCIBreak(), and the call raises \c ORA-01013.  A pending interrupt is checked
+    before a commit (\c Datasource::commit(), @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", a SQL
+    \c COMMIT statement, or \c OCIDirPathFinish()) is sent; once sent, the commit is not cancelled with
+    \c OCIBreak() so that it completes and reports its outcome (rollbacks and direct-path aborts remain
+    cancellable).  A procedure or PL/SQL block that commits can still be cancelled after it was sent and then
+    carries \c commit_outcome_unknown (see @ref ora_commit_outcome).  What happens then depends on Oracle Net's
+    break mode and on the network between the client and the server:
     - <b>out-of-band break</b> (Oracle's default, when the client and the server both support it): the break is
       sent as TCP urgent data, which the server process gets at once, so every statement is cancelled at once,
       including one that waits on the server: for a row lock or another lock, in \c DBMS_SESSION.SLEEP, or for any
@@ -44,7 +63,10 @@
       descriptor or EZConnect parameters, or the driver's \c "recv-timeout" option for a single connection) ends
       the call, with \c ORA-12609; the session cannot be used afterwards, and the driver connects again; note that a
       receive timeout also ends any statement that runs longer than it.  Setting
-      \c DISABLE_OOB=ON in the client's \c sqlnet.ora for such a path turns this case into in-band break.
+      \c DISABLE_OOB=ON in the client's \c sqlnet.ora for such a path turns this case into in-band break.  The same
+      receive-timeout requirement applies to an interrupted piecewise LOB write: after \c OCIBreak(), \c OCIReset()
+      waits for the server's reply, so without \c "recv-timeout" (or \c SQLNET.RECV_TIMEOUT) an interrupted LOB write
+      waits on a silent line.
 
     So that a blocked statement can always be cancelled (and an interface using it does not stay blocked when it
     is stopped), the database server must not set \c DISABLE_OOB=ON, and the network between the client and the

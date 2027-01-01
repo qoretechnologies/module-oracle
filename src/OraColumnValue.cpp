@@ -67,16 +67,19 @@ void OraColumnValue::del(ExceptionSink *xsink) {
         case SQLT_BLOB:
             if (buf.ptr)
                 OCIDescriptorFree(buf.ptr, OCI_DTYPE_LOB);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_RDD:
             if (buf.ptr)
                 OCIDescriptorFree(buf.ptr, OCI_DTYPE_ROWID);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_RSET:
             if (buf.ptr)
                 OCIHandleFree(buf.ptr, OCI_HTYPE_STMT);
+            buf.ptr = nullptr;
             break;
 
         case SQLT_TIMESTAMP:
@@ -87,16 +90,19 @@ void OraColumnValue::del(ExceptionSink *xsink) {
                 //printd(5, "OraColumnValue::del() this=%p freeing TIMESTAMP descriptor %p\n", this, buf.odt);
                 OCIDescriptorFree(buf.odt, QORE_DTYPE_TIMESTAMP);
             }
+            buf.odt = nullptr;
             break;
 
         case SQLT_INTERVAL_YM:
             if (buf.oi)
                 OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_YM);
+            buf.oi = nullptr;
             break;
 
         case SQLT_INTERVAL_DS:
             if (buf.oi)
                 OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_DS);
+            buf.oi = nullptr;
             break;
 
         case SQLT_BIN:
@@ -111,6 +117,7 @@ void OraColumnValue::del(ExceptionSink *xsink) {
         case SQLT_LNG:
             if (buf.lng)
                 delete buf.lng;
+            buf.lng = nullptr;
             break;
 
         case SQLT_NTY:
@@ -122,6 +129,7 @@ void OraColumnValue::del(ExceptionSink *xsink) {
                 //printd(5, "freeing pointer with free(%p)\n", buf.ptr);
                 free(buf.ptr);
             }
+            buf.ptr = nullptr;
             break;
     }
 }
@@ -130,6 +138,10 @@ void OraColumnValue::del(ExceptionSink *xsink) {
 
 QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool destructive) {
     assert(!array);
+    const int64 max_limit = stmt.getMaxResponseSize();
+    if (max_limit > 0 && stmt.accountResponseBytes(8, xsink)) {
+        return QoreValue();
+    }
     // SQL NULL returned
     if (ind == -1)
         return null();
@@ -138,6 +150,9 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
         case SQLT_INT:
         case SQLT_UIN:
             //printd(5, "OraColumnValue::getValue() buf.i8: %lld\n", buf.i8);
+            if (max_limit > 0 && stmt.accountResponseBytes(sizeof(int64), xsink)) {
+                return QoreValue();
+            }
             return buf.i8;
 
         case SQLT_FLT:
@@ -153,50 +168,91 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
 #ifdef SQLT_IBDOUBLE
         case SQLT_IBDOUBLE:
 #endif
+            if (max_limit > 0 && stmt.accountResponseBytes(sizeof(double), xsink)) {
+                return QoreValue();
+            }
             return buf.f8;
 
         case SQLT_DAT:
+            if (max_limit > 0 && stmt.accountResponseBytes(7, xsink)) {
+                return QoreValue();
+            }
             return convert_date_time(buf.date);
 
         case SQLT_TIMESTAMP:
         case SQLT_DATE:
+            if (max_limit > 0 && stmt.accountResponseBytes(11, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getTimestamp(false, buf.odt, xsink);
 
         case SQLT_TIMESTAMP_TZ:
         case SQLT_TIMESTAMP_LTZ:
+            if (max_limit > 0 && stmt.accountResponseBytes(13, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getTimestamp(true, buf.odt, xsink);
 
         case SQLT_INTERVAL_YM:
+            if (max_limit > 0 && stmt.accountResponseBytes(5, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getIntervalYearMonth(buf.oi, xsink);
 
         case SQLT_INTERVAL_DS:
+            if (max_limit > 0 && stmt.accountResponseBytes(11, xsink)) {
+                return QoreValue();
+            }
             return stmt.getData()->getIntervalDaySecond(buf.oi, xsink);
 
         case SQLT_BIN:
         case SQLT_LBI:
-        case SQLT_LVB:
+        case SQLT_LVB: {
             //printd(5, "OraColumnValue::getValue() this=%p SQLT_LVB ptr=%p\n", this, buf.ptr);
-            return stmt.getData()->getBinary((OCIRaw*)buf.ptr);
+            SimpleRefHolder<BinaryNode> bin(stmt.getData()->getBinary((OCIRaw*)buf.ptr));
+            if (max_limit > 0 && bin && stmt.accountResponseBytes(bin->size(), xsink)) {
+                return QoreValue();
+            }
+            return bin.release();
+        }
 
         case SQLT_CLOB:
-            return stmt.getData()->readClob((OCILobLocator*)buf.ptr, stmt.getEncoding(), xsink);
-
         case SQLT_BLOB:
-            return stmt.getData()->readBlob((OCILobLocator*)buf.ptr, xsink);
+            return stmt.readLob((OCILobLocator*)buf.ptr, dtype == SQLT_CLOB, xsink);
 
-        case SQLT_LNG:
-            return buf.lng->takeValue();
+        case SQLT_LNG: {
+            ValueHolder v(buf.lng->takeValue(), xsink);
+            if (max_limit > 0) {
+                uint64_t sz = 0;
+                if (v->getType() == NT_STRING) {
+                    sz = v->get<const QoreStringNode>()->size();
+                } else if (v->getType() == NT_BINARY) {
+                    sz = v->get<const BinaryNode>()->size();
+                }
+                if (stmt.accountResponseBytes(sz, xsink)) {
+                    return QoreValue();
+                }
+            }
+            return v.release();
+        }
 
         case SQLT_RSET: {
             if (!alt_output) {
-                QoreOracleStatement tstmt(stmt.getDatasource(), (OCIStmt*)buf.takePtr());
-                if (horizontal)
-                    return tstmt.fetchRows(xsink);
-                return tstmt.fetchColumns(false, xsink);
+                QoreOracleStatement tstmt(stmt.getDatasource(), (OCIStmt*)buf.ptr,
+                    stmt.getResponseBytesCounter());
+                tstmt.setCursorShape(cursor_shape);
+                QoreValue rv = horizontal
+                    ? QoreValue(tstmt.fetchRows(xsink))
+                    : QoreValue(tstmt.fetchColumns(false, xsink));
+                // Keep buf.ptr owned by OraColumnValue so subsequent outer rows can fetch into the bound OCIStmt*
+                tstmt.detachHandle();
+                return rv;
             }
             else {
-                // return an SQLStatement object
-                return stmt.getDatasource()->getSQLStatementObjectForResultSet(new QorePreparedStatement(stmt.getDatasource(), (OCIStmt*)buf.takePtr()));
+                // return an SQLStatement object sharing the outer statement's response-size counter (qore#10299)
+                return stmt.getDatasource()->getSQLStatementObjectForResultSet(
+                    new QorePreparedStatement(stmt.getDatasource(), (OCIStmt*)buf.takePtr(),
+                        stmt.getResponseBytesCounter()));
             }
         }
 
@@ -216,7 +272,7 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 //printd(5, "OraColumnValue::getValue() allocated OBJECT: %p\n", buf.oraObj);
                 if (*pp_ind == OCI_IND_NULL || *pp_ind == OCI_IND_BADNULL)
                     return null();
-                return objToQore(conn, buf.oraObj, xsink);
+                return objToQore(conn, buf.oraObj, xsink, &stmt);
             }
             else {
                 assert(subdtype == SQLT_NTY_COLLECTION);
@@ -226,7 +282,7 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 //printd(5, "OraColumnValue::getValue() allocated COLLECTION: %p\n", buf.oraColl);
                 if (*pp_ind == OCI_IND_NULL || *pp_ind == OCI_IND_BADNULL)
                     return null();
-                return collToQore(conn, buf.oraColl, xsink);
+                return collToQore(conn, buf.oraColl, xsink, &stmt);
             }
             break;
         } // SQLT_NTY
@@ -243,21 +299,29 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
                 return QoreValue();
 
             str->terminate(len);
+            if (max_limit > 0 && stmt.accountResponseBytes(len, xsink)) {
+                return QoreValue();
+            }
             return str.release();
         }
 #endif
 
         case SQLT_VNU:
         case SQLT_NUM: {
+            QoreString nstr(stmt.getEncoding());
+            QoreOracleConnection::ociNumberToString((const OCINumber*)buf.ptr, nstr);
+            if (max_limit > 0 && stmt.accountResponseBytes(nstr.size(), xsink)) {
+                return QoreValue();
+            }
             int nopt = stmt.getData()->getNumberOption();
             switch (nopt) {
                 case OPT_NUM_OPTIMAL:
-                    return stmt.getData()->getNumberOptimal((const char*)buf.ptr);
+                    return stmt.getData()->getNumberOptimal(nstr.c_str());
                 case OPT_NUM_STRING:
-                    return doReturnString(destructive);
+                    return new QoreStringNode(nstr.c_str(), nstr.size(), stmt.getEncoding());
             }
             assert(nopt == OPT_NUM_NUMERIC);
-            return new QoreNumberNode((const char*)buf.ptr);
+            return new QoreNumberNode(nstr.c_str());
         }
     }
 
@@ -271,6 +335,9 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
     //   subsection string_sizes CHAR and VARCHAR2 to Qore String
     if (/*dtype == SQLT_AFC ||*/ dtype == SQLT_AVC)
         remove_trailing_blanks((char *)buf.ptr);
+    if (max_limit > 0 && stmt.accountResponseBytes(strlen((const char*)buf.ptr), xsink)) {
+        return QoreValue();
+    }
     return doReturnString(destructive);
 }
 
@@ -299,12 +366,28 @@ void OraColumnValue::freeObject(ExceptionSink* xsink) {
         if (buf.oraObj) {
             OCI_ObjectFree2(&conn->ocilib, buf.oraObj, xsink);
             buf.oraObj = nullptr;
+            conn->objectFreed(obj_generation);
         }
     } else {
         //printd(5, "OraColumnValue::freeObject() freed COLLECTION: %p\n", buf.oraColl);
         if (buf.oraColl) {
             OCI_CollFree2(&conn->ocilib, buf.oraColl, xsink);
             buf.oraColl = nullptr;
+            conn->objectFreed(obj_generation);
         }
+    }
+}
+
+void OraColumnValue::setObject(OCI_Object* obj) {
+    buf.oraObj = obj;
+    if (obj) {
+        obj_generation = stmt.getData()->objectCreated();
+    }
+}
+
+void OraColumnValue::setColl(OCI_Coll* coll) {
+    buf.oraColl = coll;
+    if (coll) {
+        obj_generation = stmt.getData()->objectCreated();
     }
 }

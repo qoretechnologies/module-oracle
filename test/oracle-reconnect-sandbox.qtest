@@ -40,6 +40,8 @@ class OracleReconnectSandboxTest inherits QUnit::Test {
             \testInTransactionDenied());
         addTestCase("ORA-12609 receive-timeout reconnect refused when network policy revoked (qore#8669)",
             \testOra12609RecvTimeoutDenied());
+        addTestCase("ORA-12609 receive-timeout reconnect refused when raw datasource policy revoked (qore#8669)",
+            \testOra12609RecvTimeoutRawPolicyRevoked());
         addTestCase("ORA-12609 receive-timeout reconnect succeeds when allowed (qore#8669)",
             \testOra12609RecvTimeoutAllowed());
         addTestCase("DatasourcePool reconnect refused when raw datasource policy revoked (qore#8669)",
@@ -148,7 +150,14 @@ class OracleReconnectSandboxTest inherits QUnit::Test {
         *hash<auto> row = admin.selectRow("SELECT serial# FROM v$session WHERE sid = %v", sid);
         assertTrue(exists row, sprintf("found session sid %d in v$session", sid));
         int serial = int(row."serial#");
-        admin.execRaw(sprintf("ALTER SYSTEM KILL SESSION '%d,%d' IMMEDIATE", sid, serial));
+        try {
+            admin.execRaw(sprintf("ALTER SYSTEM KILL SESSION '%d,%d' IMMEDIATE", sid, serial));
+        } catch (hash<ExceptionInfo> ex) {
+            # ORA-00031: session marked for kill: the session is killed when its current call ends
+            if (ex.desc !~ /ORA-00031/) {
+                rethrow;
+            }
+        }
         return serial;
     }
 
@@ -283,6 +292,35 @@ class OracleReconnectSandboxTest inherits QUnit::Test {
         assertTrue(inlist("NETWORK-ACCESS-DENIED", chain),
             sprintf("NETWORK-ACCESS-DENIED present in ORA-12609 exception chain: %y", chain));
         assertThrows("NETWORK-ACCESS-DENIED", \ds.open());
+    }
+
+    #! The driver itself refuses the reconnect, before it connects
+    /** A denied network destination is also refused when the client has connected, before the logon, so only the raw
+        datasource policy shows that the driver checks the reconnect after a receive timeout
+    */
+    private testOra12609RecvTimeoutRawPolicyRevoked() {
+        requireLiveDb(False);
+        SandboxManager sm = makeAllowingSandbox();
+        Datasource ds = openSandboxed(sm, {"recv-timeout": 1000});
+        on_exit try { ds.close(); } catch () {}
+
+        assertEq(1, int(ds.selectRow("SELECT 1 AS ok FROM dual").ok), "initial query succeeded");
+
+        sm.setRawDatasourcePolicy(False);
+
+        *hash<ExceptionInfo> got_ex;
+        try {
+            ds.exec("BEGIN DBMS_SESSION.SLEEP(4); END;");
+        } catch (hash<ExceptionInfo> ex) {
+            got_ex = ex;
+        }
+        assertTrue(exists got_ex, "ORA-12609 timeout raised exception");
+        list<string> chain = errorChain(got_ex);
+        assertEq("DBI:ORACLE:OCI-ERROR", got_ex.err,
+            sprintf("ORA-12609 OCI error raised first (chain: %y)", chain));
+        assertTrue(inlist("DATASOURCE-ACCESS-DENIED", chain),
+            sprintf("DATASOURCE-ACCESS-DENIED present in ORA-12609 exception chain: %y", chain));
+        assertThrows("DATASOURCE-ACCESS-DENIED", \ds.open());
     }
 
     private testOra12609RecvTimeoutAllowed() {

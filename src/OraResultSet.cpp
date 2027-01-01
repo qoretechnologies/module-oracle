@@ -310,12 +310,15 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                 if (!info) {
                    return -1;
                 }
-                w->buf.oraObj = objPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink);
+                w->setObject(objPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink));
                 if (*xsink) {
                    return -1;
                 }
 
-                stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink);
+                // a define that finds the connection lost can end with the object freed or the columns deleted
+                if (stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink)) {
+                   return -1;
+                }
                 conn->checkerr(OCIDefineObject((OCIDefine *) w->defp,
                                                 conn->errhp,
                                                 w->buf.oraObj->typinf->tdo,
@@ -329,11 +332,14 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
                 if (!info) {
                    return -1;
                 }
-                w->buf.oraColl = collPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink);
+                w->setColl(collPlaceholderQore(conn, info, w->subdtypename.c_str(), xsink));
                 if (*xsink) {
                    return -1;
                 }
-                stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink);
+                // a define that finds the connection lost can end with the object freed or the columns deleted
+                if (stmt.defineByPos(w->defp, i + 1, 0, 0, w->dtype, &w->ind, xsink)) {
+                   return -1;
+                }
                 conn->checkerr(OCIDefineObject((OCIDefine *) w->defp,
                                                 conn->errhp,
                                                 w->buf.oraColl->typinf->tdo,
@@ -360,15 +366,24 @@ int OraResultSet::define(const char *str, ExceptionSink *xsink) {
 #endif
 
          case SQLT_NUM:
-            w->maxsize = ORACLE_NUMBER_STR_LEN;
-            w->buf.ptr = malloc(sizeof(char) * (w->maxsize + 1));
-            stmt.defineByPos(w->defp, i + 1, w->buf.ptr, w->maxsize + 1, SQLT_STR, &w->ind, xsink);
+            w->maxsize = sizeof(OCINumber);
+            w->buf.ptr = malloc(sizeof(OCINumber));
+            if (!w->buf.ptr) {
+               xsink->outOfMemory();
+               return -1;
+            }
+            memset(w->buf.ptr, 0, sizeof(OCINumber));
+            stmt.defineByPos(w->defp, i + 1, w->buf.ptr, sizeof(OCINumber), SQLT_VNU, &w->ind, xsink);
             break;
 
          default: // treated as a string
             if (w->charlen)
                w->maxsize = get_char_width(stmt.getEncoding(), w->charlen);
             w->buf.ptr = malloc(sizeof(char) * (w->maxsize + 1));
+            if (!w->buf.ptr) {
+               xsink->outOfMemory();
+               return -1;
+            }
             //printd(0, "OraResultSet::define() i=%d, buf=%p, maxsize=%d\n", i + 1, w->buf.ptr, w->maxsize);
             stmt.defineByPos(w->defp, i + 1, w->buf.ptr, w->maxsize + 1, SQLT_STR, &w->ind, xsink);
             break;

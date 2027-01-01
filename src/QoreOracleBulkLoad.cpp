@@ -364,12 +364,16 @@ public:
             return -1;
         }
 
-        OCI_TypeInfo* type_info;
+        OCI_TypeInfo* type_info = nullptr;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            type_info = OCI_TypeInfoGet2(&conn.ocilib, conn.ocilib_cn, table->c_str(), OCI_TIF_TABLE, xsink);
+            cancelled = cancel_helper.checkCancel(xsink, "reading Oracle table metadata");
+            if (!cancelled) {
+                type_info = OCI_TypeInfoGet2(&conn.ocilib, conn.ocilib_cn, table->c_str(), OCI_TIF_TABLE, xsink);
+            }
         }
-        if (*xsink) {
+        if (cancelled || *xsink) {
             return -1;
         }
         if (!type_info) {
@@ -560,12 +564,17 @@ public:
         if (qore_check_cancel(xsink, "Oracle OCI direct path prepare")) {
             return -1;
         }
+        sword prep_rc = OCI_ERROR;
+        cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            if (conn.checkerr(OCIDirPathPrepare(ctx, conn.svchp, conn.errhp),
-                    "QoreOracleBulkLoadState::initialize() OCIDirPathPrepare", xsink)) {
-                return -1;
+            cancelled = cancel_helper.checkCancel(xsink, "preparing Oracle direct-path load");
+            if (!cancelled) {
+                prep_rc = OCIDirPathPrepare(ctx, conn.svchp, conn.errhp);
             }
+        }
+        if (cancelled || conn.checkerr(prep_rc, "QoreOracleBulkLoadState::initialize() OCIDirPathPrepare", xsink)) {
+            return -1;
         }
         prepared = true;
 
@@ -719,10 +728,14 @@ public:
             // the service context is another one if the connection is made again; the old handle is kept until the
             // connection is destroyed, so the new one cannot have its address
             const OCISvcCtx* svchp = conn.svchp;
-            sword rc;
-            {
+            sword rc = OCI_ERROR;
+            if (success) {
+                // Do not register QoreOracleCancelHelper around OCIDirPathFinish(): it commits
+                // the loaded rows, so cancelling it once sent leaves the outcome unknown.
+                rc = OCIDirPathFinish(ctx, conn.errhp);
+            } else {
                 QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-                rc = success ? OCIDirPathFinish(ctx, conn.errhp) : OCIDirPathAbort(ctx, conn.errhp);
+                rc = OCIDirPathAbort(ctx, conn.errhp);
             }
             prepared = false;
             // OCIDirPathFinish() commits the rows
@@ -767,10 +780,17 @@ private:
         if (qore_check_cancel(xsink, "Oracle OCI direct path stream load")) {
             return -1;
         }
-        sword rc;
+        sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-            rc = OCIDirPathLoadStream(ctx, stream_handle, conn.errhp);
+            cancelled = cancel_helper.checkCancel(xsink, "loading Oracle direct-path stream");
+            if (!cancelled) {
+                rc = OCIDirPathLoadStream(ctx, stream_handle, conn.errhp);
+            }
+        }
+        if (cancelled) {
+            return -1;
         }
         if (rc == OCI_SUCCESS) {
             return 0;
@@ -818,10 +838,17 @@ private:
             if (qore_check_cancel(xsink, "Oracle OCI direct path column conversion")) {
                 return -1;
             }
-            sword rc;
+            sword rc = OCI_ERROR;
+            bool cancelled = false;
             {
                 QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-                rc = OCIDirPathColArrayToStream(array, ctx, stream_handle, conn.errhp, row_count, row_offset);
+                cancelled = cancel_helper.checkCancel(xsink, "converting Oracle direct-path array");
+                if (!cancelled) {
+                    rc = OCIDirPathColArrayToStream(array, ctx, stream_handle, conn.errhp, row_count, row_offset);
+                }
+            }
+            if (cancelled) {
+                return -1;
             }
             if (rc == OCI_SUCCESS_WITH_INFO) {
                 if (conn.checkerr(rc,

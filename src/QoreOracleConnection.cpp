@@ -476,6 +476,7 @@ QoreOracleConnection::QoreOracleConnection(Datasource &n_ds, ExceptionSink *xsin
    // fake the OCI_Connection
    ocilib_cn->err = errhp;
    ocilib_cn->cxt = svchp;
+   ocilib_cn->session_lost = lost;
    ocilib_cn->tinfs = OCI_ListCreate2(&ocilib, OCI_IPC_TYPE_INFO);
 
    ocilib_cn->svr = srvhp;                        // OCI server handle
@@ -527,8 +528,15 @@ QoreOracleConnection::~QoreOracleConnection() {
       logoff();
 
    if (ocilib_cn) {
-      if (ocilib_cn->tinfs)
+      // every statement and its values are freed before the connection
+      assert(!current_objects);
+      assert(!retired_objects);
+      closeRetiredTypeDescriptions();
+      if (ocilib_cn->tinfs) {
+         // the cache is not retired when the session was abandoned or detached before (see logoff())
+         OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
          OCI_ListFree(&ocilib, ocilib_cn->tinfs);
+      }
 
       OCI_FREE(ocilib_cn->fmt_num);
 
@@ -564,9 +572,42 @@ QoreOracleConnection::~QoreOracleConnection() {
    }
 }
 
-void QoreOracleConnection::clearCache() {
-   OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
-   OCI_ListClear(&ocilib, ocilib_cn->tinfs);
+void QoreOracleConnection::retireTypeDescriptions() {
+    OCI_List* list = ocilib_cn->tinfs;
+    {
+        AutoLocker al(list->mutex);
+        // the items of the list are put in front of the retired ones, which needs no allocation; the
+        // descriptions are kept until no object can use them
+        if (list->head) {
+            OCI_Item* last = list->head;
+            while (last->next) {
+                last = last->next;
+            }
+            last->next = retired_types;
+            retired_types = list->head;
+            list->head = nullptr;
+            list->count = 0;
+        }
+    }
+    retired_objects += current_objects;
+    current_objects = 0;
+    ++type_generation;
+    if (!retired_objects && !call_depth) {
+        closeRetiredTypeDescriptions();
+    }
+}
+
+void QoreOracleConnection::closeRetiredTypeDescriptions() {
+    OCI_Item* item = retired_types;
+    retired_types = nullptr;
+    while (item) {
+        OCI_Item* next = item->next;
+        OCI_TypeInfo* typinf = static_cast<OCI_TypeInfo*>(item->data);
+        OCI_TypeInfoClose(typinf);
+        OCI_MemFree(typinf);
+        OCI_MemFree(item);
+        item = next;
+    }
 }
 
 void QoreOracleConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {
@@ -789,9 +830,9 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the receive timeout of the connection to the "
                 "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
+        // Clearing array binds must not try to free temporary LOBs on the timed-out session.
+        setLost(true);
         if (owner_reconnects) {
-            // the session cannot be used again: it is not ended when the owner closes the connection
-            lost = true;
             return false;
         }
         clearStatements(nullptr, xsink);
@@ -817,6 +858,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             abortConnection(xsink);
             return false;
         }
+        setLost(false);
         clearWarnings();
         // close all statements and remove private data but leave datasource open
         ds.connectionRecovered(xsink);
@@ -824,12 +866,10 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
 
     //dbg();
-    // see if server is connected
-    if (ping == -1 && ocilib_init) {
-        ExceptionSink xsink2;
-        ping = OCI_Ping(&ocilib, ocilib_cn, &xsink2);
-        // do not allow ping exceptions to be propagated to the caller
-        xsink2.clear();
+    // see if server is connected; call OCIPing() directly so a failed ping never invokes ocilib_err_handler()
+    if (ping == -1 && svchp && errhp) {
+        sword rc = OCIPing(svchp, errhp, (ub4)OCI_DEFAULT);
+        ping = (rc == OCI_SUCCESS || rc == OCI_SUCCESS_WITH_INFO) ? 1 : 0;
     }
 
     if (ping) {
@@ -837,12 +877,13 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
         if (call && oracle_outcome_unknown(errcode)) {
             call->setUnknown();
         }
-        doException(who, errbuf, errcode, xsink);
+        // ping confirmed the connection is alive: treat as an ordinary statement error (qore#10174)
+        doException(who, errbuf, errcode, xsink, true);
         return false;
     }
 
     // the session is gone: its resources (ex: temporary LOBs) were released by the server and cannot be freed
-    lost = true;
+    setLost(true);
     // the server can have executed the call before the connection was lost
     if (call) {
         call->setUnknown();
@@ -852,14 +893,19 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // therefore in all cases all statements will be invalidated and closed when we lose a connection
     // we can only recover a plain "exec" or "select" call
     if (ds.activeTransaction()) {
-        // the original error is included, so that callers can see why the transaction was lost
-        std::string msg = remove_trailing_newlines((char*)errbuf);
-        redact(msg);
         QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
         arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
-        xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
-            "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
-            msg.c_str());
+        if (qore_dbi_msg_restricted()) {
+            xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
+                "lost while in a transaction; %s", oracle_lost_transaction(call));
+        } else {
+            // the original error is included, so that callers can see why the transaction was lost
+            std::string msg = remove_trailing_newlines((char*)errbuf);
+            redact(msg);
+            xsink->raiseExceptionArg("DBI:ORACLE:TRANSACTION-ERROR", arg, "connection to the Oracle database server "
+                "lost while in a transaction; %s: %s: %s", oracle_lost_transaction(call), who ? who : "<unknown>",
+                msg.c_str());
+        }
     }
 
     if (owner_reconnects) {
@@ -906,7 +952,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             return false;
         }
 
-        lost = false;
+        setLost(false);
 
         // clear warnings
         clearWarnings();
@@ -941,6 +987,32 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // free state completely and close the datasource
     abortConnection(xsink);
     return false;
+}
+
+void QoreOracleConnection::freeTemporaryLob(OCILobLocator* loc) {
+    if (OCILobFreeTemporary(svchp, errhp, loc) != OCI_ERROR) {
+        return;
+    }
+    sb4 code = 0;
+    text buf[QORE_OCI_ERROR_MSG_SIZE];
+    OCIErrorGet(errhp, 1, nullptr, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
+    if (code == 12609) {
+        detachOutOfStepSession();
+    }
+}
+
+void qore_oracle_session_out_of_step(void* usrdata) {
+    if (usrdata) {
+        static_cast<QoreOracleConnection*>(usrdata)->detachOutOfStepSession();
+    }
+}
+
+void QoreOracleConnection::setLost(bool l) {
+    lost = l;
+    // the temporary LOBs of objects and collections (ocilib) ask the same
+    if (ocilib_cn) {
+        ocilib_cn->session_lost = l;
+    }
 }
 
 void QoreOracleConnection::resetStatements(ExceptionSink* xsink) {
@@ -981,7 +1053,37 @@ void QoreOracleConnection::raiseMaskedException(ExceptionSink* xsink, const char
     xsink->raiseException(err, new QoreStringNode(desc.c_str(), desc.size(), QCS_DEFAULT));
 }
 
-int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink) {
+int QoreOracleConnection::doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink,
+        bool conn_alive) {
+    // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
+    // without Oracle client, TNS, or server text; when no connection was made and the error is not a server refusal,
+    // omit alterr as well so client/TNS codes cannot distinguish unknown host from no listener; when a ping
+    // confirmed the connection is still alive (conn_alive == true), keep ordinary statement errors (qore#10174)
+    if (qore_dbi_msg_restricted()) {
+        if (in_logon) {
+            if (qore_oracle_is_server_connect_refusal(errcode)) {
+                QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
+                arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the oracle server refused the connection (ORA-%05d)", (int)errcode);
+            } else {
+                xsink->raiseException("DBI:ORACLE:OCI-ERROR", "cannot connect to the oracle server");
+            }
+            return -1;
+        }
+        if (lost || (!conn_alive && qore_oracle_is_connection_lost(errcode))) {
+            QoreHashNode* arg = new QoreHashNode(autoTypeInfo);
+            if (errcode > 0) {
+                arg->setKeyValue("alterr", new QoreStringNodeMaker("OCI-%05d", (int)errcode), xsink);
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the connection to the oracle server was lost (ORA-%05d)", (int)errcode);
+            } else {
+                xsink->raiseExceptionArg("DBI:ORACLE:OCI-ERROR", arg,
+                    "the connection to the oracle server was lost");
+            }
+            return -1;
+        }
+    }
     // add ORA-xxxxx code to exception in arg hash in the "alterr" key
     // the description does not name the connection's values (user name, password, database), and they are masked in
     // the message of the Oracle client or server, which can name them (ex: a service name or a schema)
@@ -1138,16 +1240,27 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
    }
 
    /* log on */
+   rc = OCI_ERROR;
+   bool cancelled = false;
    {
        QoreOracleCancelHelper cancel_helper(svchp, errhp);
-       rc = OCISessionBegin(svchp, errhp, usrhp, OCI_CRED_RDBMS, OCI_DEFAULT);
+       cancelled = cancel_helper.checkCancel(xsink, "starting the Oracle session");
+       if (!cancelled) {
+           rc = OCISessionBegin(svchp, errhp, usrhp, OCI_CRED_RDBMS, OCI_DEFAULT);
+       }
    }
-   if (qore_check_cancel(xsink, "starting the Oracle session")) {
+   if (cancelled || qore_check_cancel(xsink, "starting the Oracle session")) {
        return -1;
    }
    if (checkerr(rc, "QoreOracleConnection::logon() session begin", xsink)) {
        return -1;
    }
+#ifdef QORE_ORACLE_PEER_CHECK
+   // the server can turn on failover for a service, whatever the connect descriptor says, which is known only now
+   if (peer_check.isActive() && checkNoFailover(xsink)) {
+       return -1;
+   }
+#endif
    attach_guard.logged_in = true;
 
    /* set the session attribute in the service context */
@@ -1163,6 +1276,46 @@ int QoreOracleConnection::logon(ExceptionSink *xsink) {
    return stmt.exec(session_sql, sizeof(session_sql), xsink);
 }
 
+#ifdef DEBUG
+//! set by a test: connections count as having failover
+static std::atomic<bool> ora_dbg_failover_enabled{false};
+
+DLLLOCAL QoreValue ora_dbg_set_failover_enabled(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    ora_dbg_failover_enabled = get_param_value(args, 0).getAsBool();
+    return QoreValue();
+}
+
+#ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+DLLLOCAL QoreValue ora_dbg_set_changed_targets(const QoreListNode* args, RuntimeConfig& rc, ExceptionSink* xsink) {
+    qore_oracle_targets::dbg_changed_targets = (int)get_param_value(args, 0).getAsBigInt();
+    return QoreValue();
+}
+#endif
+#endif
+
+#ifdef QORE_ORACLE_PEER_CHECK
+int QoreOracleConnection::checkNoFailover(ExceptionSink* xsink) {
+    // the attribute is an int (boolean) or a ub4, depending on the version of the client
+    ub4 enabled = 0;
+    if (checkerr(OCIAttrGet(srvhp, OCI_HTYPE_SERVER, &enabled, nullptr, OCI_ATTR_TAF_ENABLED, errhp),
+            "QoreOracleConnection::checkNoFailover()", xsink)) {
+        return -1;
+    }
+#ifdef DEBUG
+    if (ora_dbg_failover_enabled) {
+        enabled = 1;
+    }
+#endif
+    if (!enabled) {
+        return 0;
+    }
+    qore_oracle_targets::raise_denied(xsink, "the Oracle connection has Transparent Application Failover, "
+        "which the database service can turn on: the Oracle client would make a lost connection again by itself, "
+        "without a check against the sandbox; use a service without failover");
+    return -1;
+}
+#endif
+
 int QoreOracleConnection::descriptorAlloc(void** descpp, unsigned type, const char* who, ExceptionSink* xsink) {
    return checkerr(OCIDescriptorAlloc(*env, descpp, type, 0, 0), who, xsink);
 }
@@ -1172,7 +1325,7 @@ int QoreOracleConnection::handleAlloc(void** hndlpp, unsigned type, const char* 
 }
 
 int QoreOracleConnection::commit(ExceptionSink* xsink) {
-   if (qore_check_cancel(xsink)) {
+   if (qore_check_cancel(xsink, "committing Oracle transaction")) {
       return -1;
    }
    // the commit's round trip carries any session attribute change, so the session reports the
@@ -1180,11 +1333,12 @@ int QoreOracleConnection::commit(ExceptionSink* xsink) {
    if (applyThreadSessionInfo(xsink)) {
       return -1;
    }
-   sword rc;
-   {
-      QoreOracleCancelHelper cancel_helper(svchp, errhp);
-      rc = OCITransCommit(svchp, errhp, (ub4) 0);
+   if (qore_check_cancel(xsink, "committing Oracle transaction")) {
+      return -1;
    }
+   // Do not register QoreOracleCancelHelper around OCITransCommit(): once the commit is sent,
+   // cancelling it with OCIBreak() leaves the transaction outcome unknown.
+   sword rc = OCITransCommit(svchp, errhp, (ub4) 0);
    OracleCommitCall call(OracleCommitKind::Commit);
    if (checkerr(rc, "QoreOracleConnection:commit()", xsink, nullptr, &call)) {
       // the connection can have been deleted here
@@ -1212,10 +1366,17 @@ int QoreOracleConnection::rollback(ExceptionSink* xsink) {
    if (applyThreadSessionInfo(xsink)) {
       return -1;
    }
-   sword rc;
+   sword rc = OCI_ERROR;
+   bool cancelled = false;
    {
       QoreOracleCancelHelper cancel_helper(svchp, errhp);
-      rc = OCITransRollback(svchp, errhp, (ub4) 0);
+      cancelled = cancel_helper.checkCancel(xsink, "rolling back Oracle transaction");
+      if (!cancelled) {
+         rc = OCITransRollback(svchp, errhp, (ub4) 0);
+      }
+   }
+   if (cancelled) {
+      return -1;
    }
    return checkerr(rc, "QoreOracleConnection:rollback()", xsink);
 }
@@ -1264,43 +1425,104 @@ DateTimeNode* QoreOracleConnection::getTimestamp(bool get_tz, OCIDateTime *odt, 
     return DateTimeNode::makeAbsolute(zone, year, month, day, hour, minute, second, ns / 1000);
 }
 
-BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *xsink) {
+bool QoreOracleConnection::isEmptyLob(OCILobLocator* lobp, ub1& csfrm) {
+    csfrm = SQLCS_IMPLICIT;
+    // this call does not contact the server; it fails for the value of EMPTY_BLOB() and EMPTY_CLOB()
+    if (OCILobCharSetForm(*env, errhp, lobp, &csfrm) == OCI_SUCCESS) {
+        return false;
+    }
+    csfrm = SQLCS_IMPLICIT;
+    ub4 len = 0;
+    return OCILobGetLength(svchp, errhp, lobp, &len) == OCI_SUCCESS && !len;
+}
+
+BinaryNode *QoreOracleConnection::readBlob(OCILobLocator *lobp, ExceptionSink *xsink,
+        uint64_t* remaining_bytes, int64 max_limit) {
     // check for interrupt before LOB read
     if (qore_check_cancel(xsink)) {
         return nullptr;
     }
+    ub1 csfrm;
+    if (isEmptyLob(lobp, csfrm)) {
+        return new BinaryNode;
+    }
+
     // retrieve *LOB data
     void *dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return nullptr;
+    }
     ON_BLOCK_EXIT(free, dbuf);
     ub4 amt = 0;
 
     SimpleRefHolder<BinaryNode> b(new BinaryNode);
+    LobReadCtx ctx{*b, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
-    sword rc;
+    sword rc = OCI_ERROR;
+    bool cancelled = false;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, *b, readBlobCallback, 0, 0);
+        cancelled = cancel_helper.checkCancel(xsink, "reading Oracle BLOB");
+        if (!cancelled) {
+            rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readBlobCallback, 0, 0);
+        }
+    }
+    if (cancelled) {
+        return nullptr;
+    }
+    if (ctx.exceeded) {
+        xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
+            "Oracle query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_limit));
+        return nullptr;
     }
     if (checkerr(rc, "QoreOracleConnection::readBlob()", xsink))
         return nullptr;
     return b.release();
 }
 
-QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink *xsink) {
+QoreStringNode *QoreOracleConnection::readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink *xsink,
+        uint64_t* remaining_bytes, int64 max_limit) {
     // check for interrupt before LOB read
     if (qore_check_cancel(xsink)) {
         return nullptr;
     }
+    // an NCLOB is read with the character set form of its locator
+    ub1 csfrm;
+    if (isEmptyLob(lobp, csfrm)) {
+        return new QoreStringNode(enc);
+    }
+
     void *dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return nullptr;
+    }
     ON_BLOCK_EXIT(free, dbuf);
     ub4 amt = 0;
 
     QoreStringNodeHolder str(new QoreStringNode(enc));
+    LobReadCtx ctx{*str, remaining_bytes, false};
     // read LOB data in streaming callback mode with cancel helper for interruptibility
-    sword rc;
+    sword rc = OCI_ERROR;
+    bool cancelled = false;
     {
         QoreOracleCancelHelper cancel_helper(svchp, errhp);
-        rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, *str, readClobCallback, (ub2)charsetid, 0);
+        cancelled = cancel_helper.checkCancel(xsink, "reading Oracle CLOB");
+        if (!cancelled) {
+            rc = OCILobRead(svchp, errhp, lobp, &amt, 1, dbuf, LOB_BLOCK_SIZE, &ctx, readClobCallback, (ub2)charsetid,
+                csfrm);
+        }
+    }
+    if (cancelled) {
+        return nullptr;
+    }
+    if (ctx.exceeded) {
+        xsink->raiseException("DBI:ORACLE:RESPONSE-SIZE-ERROR",
+            "Oracle query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_limit));
+        return nullptr;
     }
     if (checkerr(rc, "QoreOracleConnection::readClob()", xsink))
         return nullptr;
@@ -1315,22 +1537,35 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 #ifdef HAVE_OCILOBWRITE2
     oraub8 amtp = buflen;
     if (buflen <= LOB_BLOCK_SIZE) {
-        sword rc;
+        sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
+                rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
+            }
+        }
+        if (cancelled) {
+            return -1;
         }
         return checkerr(rc, desc, xsink);
     }
 
     // retrieve *LOB data
     void* dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return -1;
+    }
     ON_BLOCK_EXIT(free, dbuf);
 
     oraub8 offset = 0;
     while (true) {
         // check for interrupt periodically during chunked LOB write
         if (offset && qore_check_cancel(xsink)) {
+            OCIBreak(svchp, errhp);
+            OCIReset(svchp, errhp);
             return -1;
         }
         ub1 piece;
@@ -1348,10 +1583,21 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
         // copy data to buffer
         memcpy(dbuf, ((char*)bufp) + offset, len);
 
-        sword rc;
+        sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
+                rc = OCILobWrite2(svchp, errhp, lobp, &amtp, 0, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
+            }
+        }
+        if (cancelled) {
+            if (offset) {
+                OCIBreak(svchp, errhp);
+                OCIReset(svchp, errhp);
+            }
+            return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);
         if (piece == OCI_LAST_PIECE) {
@@ -1371,22 +1617,35 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
 #else
     ub4 amtp = buflen;
     if (buflen <= LOB_BLOCK_SIZE) {
-        sword rc;
+        sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
+                rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, bufp, buflen, OCI_ONE_PIECE, 0, 0, charsetid, SQLCS_IMPLICIT);
+            }
+        }
+        if (cancelled) {
+            return -1;
         }
         return checkerr(rc, desc, xsink);
     }
 
     // retrieve *LOB data
     void* dbuf = malloc(LOB_BLOCK_SIZE);
+    if (!dbuf) {
+        xsink->outOfMemory();
+        return -1;
+    }
     ON_BLOCK_EXIT(free, dbuf);
 
     ub4 offset = 0;
     while (true) {
         // check for interrupt periodically during chunked LOB write
         if (offset && qore_check_cancel(xsink)) {
+            OCIBreak(svchp, errhp);
+            OCIReset(svchp, errhp);
             return -1;
         }
         ub1 piece;
@@ -1404,10 +1663,21 @@ int QoreOracleConnection::writeLob(OCILobLocator* lobp, void* bufp, oraub8 bufle
         // copy data to buffer
         memcpy(dbuf, ((char*)bufp) + offset, len);
 
-        sword rc;
+        sword rc = OCI_ERROR;
+        bool cancelled = false;
         {
             QoreOracleCancelHelper cancel_helper(svchp, errhp);
-            rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
+            cancelled = cancel_helper.checkCancel(xsink, "writing Oracle LOB");
+            if (!cancelled) {
+                rc = OCILobWrite(svchp, errhp, lobp, &amtp, 1, dbuf, len, piece, 0, 0, charsetid, SQLCS_IMPLICIT);
+            }
+        }
+        if (cancelled) {
+            if (offset) {
+                OCIBreak(svchp, errhp);
+                OCIReset(svchp, errhp);
+            }
+            return -1;
         }
         //printd(5, "QoreOracleConnection::writeLob() offset: "QLLD" len: "QLLD" amtp: "QLLD" total: "QLLD" rc: %d\n", offset, len, amtp, buflen, (int)rc);
         if (piece == OCI_LAST_PIECE) {

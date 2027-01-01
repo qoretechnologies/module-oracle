@@ -1,7 +1,7 @@
 
 cmake_minimum_required(VERSION 3.5...3.31)
 
-project(qore-oracle-module VERSION 3.4.3)
+project(qore-oracle-module VERSION 3.5.0)
 
 option(enable-scu "build as a single compilation unit" ON)
 
@@ -13,7 +13,7 @@ include(CheckIncludeFileCXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qore 1.0 REQUIRED)
+find_package(Qore 3.0 REQUIRED)
 qore_find_pthreads()
 
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)

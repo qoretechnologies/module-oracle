@@ -28,7 +28,8 @@ if [ -n "$DOCKER_ORACLE" ]; then
     echo export ORACLE_PWD=qore >> /tmp/env.sh
     echo export DOCKER_ORACLE=1 >> /tmp/env.sh
     echo export QORE_DB_CONNSTR_ORACLE_SYS=oracle:system/qore@oracle >> /tmp/env.sh
-    echo export QORE_DB_CONNSTR_ORACLE=oracle:qore/qore@oracle >> /tmp/env.sh
+    # with a host and a port: the tests of lost connections need them, as they connect through an own proxy
+    echo export QORE_DB_CONNSTR_ORACLE=oracle:qore/qore@${ORACLE_PDB}%oracle:1521 >> /tmp/env.sh
 
     ci_source_env /tmp/env.sh
     set +e

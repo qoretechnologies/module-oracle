@@ -46,13 +46,17 @@
     What cannot be determined exactly is refused with \c NETWORK-ACCESS-DENIED: an alias that is not found, or that
     another naming method (LDAP, a names server) or a default domain would resolve, or whose definitions differ
     between the files that the client reads; a protocol other than TCP (\c TCPS: the certificate check of the server
-    uses the host name, which a numeric address would replace; IPC, BEQ); an \c HTTPS_PROXY; Easy Connect parameters
+    uses the host name, which a numeric address would replace; IPC, BEQ); an \c HTTPS_PROXY; a \c FAILOVER_MODE, with
+    which the client connects again by itself, also to another connect identifier (\c BACKUP); a parameter that is
+    given twice in an \c ADDRESS, or that has parameters of its own there; a name or a value with a character that can
+    have a meaning of its own in a connect descriptor (see check_characters()); Easy Connect parameters
     (<tt>?...</tt>) or an Easy Connect string without a service.
 */
 
 #include <dlfcn.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -64,6 +68,11 @@ namespace qore_oracle_targets {
 
 //! the default port of an Oracle listener
 static constexpr int DefaultPort = 1521;
+
+//! the highest number of levels of parameters in a connect descriptor
+/** All functions here that look into the parameters of a parameter call themselves for each level.
+*/
+static constexpr unsigned MaxDescriptorLevels = 16;
 
 //! a parameter of a connect descriptor: <tt>(NAME=value)</tt> or <tt>(NAME=(...)(...))</tt>
 struct Param {
@@ -96,8 +105,12 @@ static inline std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-//! parses one parameter at s[i] (at its '('); returns false with err set if it is malformed
-static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::string& err) {
+//! parses one parameter at s[i] (at its '('); returns false with err set if it is malformed or has too many levels
+static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::string& err, unsigned level = 1) {
+    if (level > MaxDescriptorLevels) {
+        err = "the connect descriptor has more than " + std::to_string(MaxDescriptorLevels) + " levels of parameters";
+        return false;
+    }
     auto skip = [&]() {
         while (i < s.size() && isspace(static_cast<unsigned char>(s[i]))) {
             ++i;
@@ -134,7 +147,7 @@ static inline bool parse_param(const std::string& s, size_t& i, Param& p, std::s
                 return true;
             }
             Param c;
-            if (!parse_param(s, i, c, err)) {
+            if (!parse_param(s, i, c, err, level + 1)) {
                 return false;
             }
             p.children.push_back(std::move(c));
@@ -193,6 +206,71 @@ static inline void render(const Param& p, std::string& out) {
     out += ')';
 }
 
+//! returns true if both have the same names, values and parameters, in the same order
+static inline bool same_param(const Param& a, const Param& b) {
+    if (a.name != b.name || a.value != b.value || a.has_children != b.has_children
+            || a.children.size() != b.children.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) {
+        if (!same_param(a.children[i], b.children[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//! renders the connect descriptor that the client gets; returns false with err set if its text can be read as another
+//! descriptor than the one given
+static inline bool render_checked(const Param& root, std::string& out, std::string& err) {
+    out.clear();
+    render(root, out);
+    Param again;
+    std::string parse_err;
+    if (!parse_descriptor(out, again, parse_err) || !same_param(root, again)) {
+        err = "the text of the connect descriptor is ambiguous";
+        return false;
+    }
+    return true;
+}
+
+//! returns true if the character can be a part of the name of a parameter, which is in upper case
+static inline bool is_name_char(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+//! returns true if the character can have a meaning of its own in the value of a parameter
+static inline bool is_reserved_char(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return u < 0x20 || u == 0x7f || c == '(' || c == ')' || c == '[' || c == ']' || c == '=' || c == '"' || c == '\''
+        || c == '\\' || c == '#';
+}
+
+//! returns false with err set if a name or a value has a character with which the client could read the descriptor in
+//! another way than it was checked
+/** The errors do not show the value, as it is one of the connection's.
+*/
+static inline bool check_characters(const Param& p, std::string& err) {
+    for (char c : p.name) {
+        if (!is_name_char(c)) {
+            err = "the name of a parameter has a character other than a letter, a digit or '_'";
+            return false;
+        }
+    }
+    for (char c : p.value) {
+        if (is_reserved_char(c)) {
+            err = "a value has a parenthesis, a bracket, '=', a quote, a backslash, '#' or a control character";
+            return false;
+        }
+    }
+    for (const Param& c : p.children) {
+        if (!check_characters(c, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline const Param* find_child(const Param& p, const char* name) {
     for (const Param& c : p.children) {
         if (c.name == name) {
@@ -202,17 +280,40 @@ static inline const Param* find_child(const Param& p, const char* name) {
     return nullptr;
 }
 
-//! collects the destinations of the ADDRESS parameters, in order; returns false with err set if one cannot be checked
-static inline bool collect_targets(const Param& p, std::vector<Target>& targets, std::string& err) {
+//! returns false with err set if the parameter or one inside it lets the client connect to something else than the
+//! ADDRESS parameters
+static inline bool check_parameter(const Param& p, std::string& err) {
     if (p.name == "HTTPS_PROXY" || p.name == "HTTPS_PROXY_PORT") {
         err = "a connection through an HTTPS proxy cannot be checked against the sandbox";
         return false;
     }
-    if (p.name == "ADDRESS") {
-        // a proxy can be given in the address itself
-        if (find_child(p, "HTTPS_PROXY") || find_child(p, "HTTPS_PROXY_PORT")) {
-            err = "a connection through an HTTPS proxy cannot be checked against the sandbox";
+    if (p.name == "FAILOVER_MODE") {
+        // the client makes a lost connection again by itself, and BACKUP can name another connect identifier
+        err = "a connection with FAILOVER_MODE cannot be checked against the sandbox: the client would connect again "
+            "without a check";
+        return false;
+    }
+    for (const Param& c : p.children) {
+        if (!check_parameter(c, err)) {
             return false;
+        }
+    }
+    return true;
+}
+
+//! collects the destinations of the ADDRESS parameters, in order; returns false with err set if one cannot be checked
+static inline bool collect_address_targets(const Param& p, std::vector<Target>& targets, std::string& err) {
+    if (p.name == "ADDRESS") {
+        // the client gets every parameter, and only one of the same name, and none inside another, would be checked
+        for (const Param& c : p.children) {
+            if (c.has_children) {
+                err = "the parameter " + c.name + " in an ADDRESS of the connect descriptor has parameters of its own";
+                return false;
+            }
+            if (find_child(p, c.name.c_str()) != &c) {
+                err = "an ADDRESS of the connect descriptor has the parameter " + c.name + " more than once";
+                return false;
+            }
         }
         const Param* proto = find_child(p, "PROTOCOL");
         std::string protocol = proto ? upper(proto->value) : std::string();
@@ -222,8 +323,8 @@ static inline bool collect_targets(const Param& p, std::vector<Target>& targets,
             return false;
         }
         if (protocol != "TCP") {
-            err = "only TCP connections can be checked against the sandbox (the address has protocol '"
-                + (proto ? proto->value : std::string("<none>")) + "')";
+            err = "only TCP connections can be checked against the sandbox (an ADDRESS of the connect descriptor has "
+                "another PROTOCOL, or none)";
             return false;
         }
         const Param* host = find_child(p, "HOST");
@@ -233,14 +334,11 @@ static inline bool collect_targets(const Param& p, std::vector<Target>& targets,
         }
         Target t;
         t.host = host->value;
-        if (t.host.size() > 1 && t.host.front() == '"' && t.host.back() == '"') {
-            t.host = t.host.substr(1, t.host.size() - 2);
-        }
         if (const Param* port = find_child(p, "PORT")) {
             char* end;
             long n = strtol(port->value.c_str(), &end, 10);
             if (port->value.empty() || *end || n <= 0 || n > 65535) {
-                err = "invalid PORT '" + port->value + "' in the connect descriptor";
+                err = "the PORT of an ADDRESS of the connect descriptor is not a number from 1 to 65535";
                 return false;
             }
             t.port = (int)n;
@@ -249,11 +347,18 @@ static inline bool collect_targets(const Param& p, std::vector<Target>& targets,
         return true;
     }
     for (const Param& c : p.children) {
-        if (!collect_targets(c, targets, err)) {
+        if (!collect_address_targets(c, targets, err)) {
             return false;
         }
     }
     return true;
+}
+
+//! checks the descriptor and collects its destinations, in order; returns false with err set if it cannot be checked
+static inline bool collect_targets(const Param& root, std::vector<Target>& targets, std::string& err) {
+    std::string text;
+    return check_characters(root, err) && render_checked(root, text, err) && check_parameter(root, err)
+        && collect_address_targets(root, targets, err);
 }
 
 //! replaces each ADDRESS (in order) with one ADDRESS per checked address; i is the index of the next ADDRESS
@@ -283,7 +388,8 @@ static inline void pin_addresses(Param& p, const std::vector<std::vector<std::st
 static inline Param make_value(const char* name, const std::string& value) {
     Param p;
     p.name = name;
-    p.value = value;
+    // as for a value in a connect descriptor
+    p.value = trim(value);
     return p;
 }
 
@@ -688,6 +794,17 @@ static inline bool get_descriptor(const char* hostname, int port, const char* db
 }
 
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS
+#ifdef DEBUG
+//! set by a test: how the destinations differ from the checked ones; see dbg_set_changed_targets()
+inline std::atomic<int> dbg_changed_targets{0};
+#endif
+
+//! raises the exception of a connection that is refused; only trusted code gets the reason (qore#10174)
+static inline void raise_denied(ExceptionSink* xsink, const char* desc) {
+    qore_dbi_raise_connect_denied(xsink, "NETWORK-ACCESS-DENIED", "the oracle connection is denied by the sandbox",
+        desc);
+}
+
 //! returns the destinations of a connection of the datasource (QDBI_METHOD_GET_CONNECT_TARGETS)
 static inline QoreListNode* get_connect_targets(Datasource* ds, ExceptionSink* xsink) {
     Param root;
@@ -695,12 +812,13 @@ static inline QoreListNode* get_connect_targets(Datasource* ds, ExceptionSink* x
     std::string err;
     if (!get_descriptor(ds->getHostName(), ds->getPort(), ds->getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection cannot be "
-            "checked against the sandbox: %s", err.c_str());
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+            err.c_str());
+        raise_denied(xsink, desc.c_str());
         return nullptr;
     }
     if (targets.empty()) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connect descriptor has no ADDRESS");
+        raise_denied(xsink, "the Oracle connect descriptor has no ADDRESS");
         return nullptr;
     }
     ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
@@ -723,14 +841,23 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
     std::string err;
     if (!get_descriptor(ds.getHostName(), ds.getPort(), ds.getDBName(), root, err)
             || !collect_targets(root, targets, err)) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection cannot be "
-            "checked against the sandbox: %s", err.c_str());
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+            err.c_str());
+        raise_denied(xsink, desc.c_str());
         return -1;
     }
+#ifdef DEBUG
+    // see dbg_set_changed_targets()
+    if (dbg_changed_targets == 1) {
+        targets.pop_back();
+    } else if (dbg_changed_targets == 2) {
+        ++targets[0].port;
+    }
+#endif
     // the destinations are determined again (a configuration file could have changed) and must be the checked ones
     if (targets.size() != checked->size()) {
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection changed after "
-            "they were checked against the sandbox");
+        raise_denied(xsink, "the destinations of the Oracle connection changed after they were checked against "
+            "the sandbox");
         return -1;
     }
     std::vector<std::vector<std::string>> addresses;
@@ -741,8 +868,8 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         QoreValue addrs = h ? h->getKeyValue("addresses") : QoreValue();
         if (host != targets[i].host
                 || h->getKeyValue("port").getAsBigInt() != targets[i].port || addrs.getType() != NT_LIST) {
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "the destinations of the Oracle connection changed after "
-                "they were checked against the sandbox");
+            raise_denied(xsink, "the destinations of the Oracle connection changed after they were checked against "
+                "the sandbox");
             return -1;
         }
         std::vector<std::string> list;
@@ -756,16 +883,21 @@ static inline int checked_connect_string(const Datasource& ds, const QoreListNod
         if (list.empty()) {
             // the message does not name the destination: its host is one of the connection's values, which
             // exceptions do not show (qore#7031)
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "no checked address for destination %d of the Oracle "
-                "connection (port %d)", (int)i + 1, targets[i].port);
+            QoreStringMaker desc("no checked address for destination %d of the Oracle connection (port %d)",
+                (int)i + 1, targets[i].port);
+            raise_denied(xsink, desc.c_str());
             return -1;
         }
         addresses.push_back(std::move(list));
     }
     size_t i = 0;
     pin_addresses(root, addresses, i);
-    out.clear();
-    render(root, out);
+    if (!render_checked(root, out, err)) {
+        QoreStringMaker desc("the destinations of the Oracle connection cannot be checked against the sandbox: %s",
+            err.c_str());
+        raise_denied(xsink, desc.c_str());
+        return -1;
+    }
     return 0;
 }
 #endif

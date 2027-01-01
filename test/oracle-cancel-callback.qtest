@@ -5,6 +5,7 @@
 %no-child-restrictions
 
 %requires QUnit
+%requires FsUtil
 %requires oracle
 
 %exec-class OracleCancelCallbackTest
@@ -13,6 +14,7 @@
 class OracleCancelCallbackTest inherits QUnit::Test {
     private {
         *string connstr;
+        bool oobTimedOut = False;
     }
 
     constructor() : QUnit::Test("OracleCancelCallbackTest", "1.0", \ARGV) {
@@ -21,10 +23,17 @@ class OracleCancelCallbackTest inherits QUnit::Test {
         if (!connstr) {
             addTestCase("No database connection configured", \testNoDatabaseConfigured());
         } else {
+            addTestCase("Oracle pre-call cancel check", \testCancelBeforeCall());
             addTestCase("Oracle cancel callback test", \testOracleCancel());
             addTestCase("Oracle blocked cancel test", \testOracleBlockedCancel());
             addTestCase("Oracle cancel of a statement waiting on a row lock", \testOracleRowLockCancel());
             addTestCase("Oracle cancel of DBMS_SESSION.SLEEP", \testOracleSleepCancel());
+            addTestCase("Oracle cancel during piecewise LOB write leaves connection usable",
+                \testPiecewiseLobWriteCancel());
+            addTestCase("Oracle interrupt before commit refuses without committing",
+                \testCommitInterruptBefore());
+            addTestCase("Oracle interrupt during commit completes without cancelling",
+                \testCommitInterruptDuring());
         }
 
         set_return_value(main());
@@ -67,8 +76,9 @@ sub runStatement(Queue q, string connstr, string lock_sql, string sql) {
     #! Interrupts a sandboxed PL/SQL block once it is executing, and returns what the block's caller saw
     /** @param body the statements of the block after it has released row 1
         @param holdRow2 True if the test locks row 2 while the block runs
+        @param waitTimeout seconds to wait for cancellation after requesting the interrupt
     */
-    private hash<auto> interruptExecuting(string body, bool holdRow2 = False) {
+    private hash<auto> interruptExecuting(string body, bool holdRow2 = False, int waitTimeout = Timeout) {
         Datasource test(connstr);
         try {
             test.exec("create table " + SignalTable + " (a number primary key)");
@@ -114,7 +124,7 @@ sub runStatement(Queue q, string connstr, string lock_sql, string sql) {
         # the interrupt runs the connection's cancel callback (OCIBreak), which cancels the executing block
         sm.requestInterrupt();
         try {
-            return resultQueue.get(Timeout * 1000);
+            return resultQueue.get(waitTimeout * 1000);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err != "QUEUE-TIMEOUT") {
                 rethrow;
@@ -126,9 +136,53 @@ sub runStatement(Queue q, string connstr, string lock_sql, string sql) {
                 "err": ex.err,
                 "desc": sprintf("the statement was not cancelled within %d seconds of the interrupt; a statement "
                     "waiting on the server is cancelled only with out-of-band break: check that the server's "
-                    "sqlnet.ora does not set DISABLE_OOB=ON", Timeout),
+                    "sqlnet.ora does not set DISABLE_OOB=ON (or set QORE_TEST_ORACLE_NO_OOB=1 for a server without "
+                    "out-of-band break)", waitTimeout),
             };
         }
+    }
+
+    #! A pending interrupt before an Oracle call raises PROGRAM-INTERRUPTED immediately and keeps the session usable
+    testCancelBeforeCall() {
+        Datasource ds(connstr);
+        ds.open();
+        on_exit ds.close();
+
+        auto sid1 = ds.selectRow("select sys_context('userenv', 'sessionid') as sid from dual").sid;
+        ds.rollback();
+
+        Program p(PO_NEW_STYLE | PO_REQUIRE_TYPES | PO_STRICT_ARGS);
+        p.loadModule("oracle");
+        p.parse("
+%modern
+hash<auto> sub run_query(Datasource ds) {
+    try {
+        ds.selectRow('select 1 as v from dual');
+        return {'cancelled': False};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'cancelled': True, 'err': ex.err, 'desc': ex.desc};
+    }
+}
+", "oracle_cancel_before_call");
+
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        p.setSandboxManager(sm);
+
+        sm.requestInterrupt();
+        hash<auto> res = p.callFunction("run_query", ds);
+        sm.clearInterrupt();
+
+        assertTrue(res.cancelled, sprintf("pre-call interrupt cancelled query (res=%y)", res));
+        assertEq("PROGRAM-INTERRUPTED", res.err, "pre-call interrupt raised PROGRAM-INTERRUPTED");
+        hash<auto> row = ds.selectRow("select 1 as ok, sys_context('userenv', 'sessionid') as sid from dual");
+        assertEq(1, row.ok, "connection usable after pre-call interrupt");
+        assertEq(sid1, row.sid, "same Oracle session kept after pre-call interrupt");
+        ds.rollback();
     }
 
     #! An executing statement is cancelled by the cancel callback when its sandbox is interrupted
@@ -161,8 +215,14 @@ sub runStatement(Queue q, string connstr, string lock_sql, string sql) {
         when the lock is released
     */
     testOracleRowLockCancel() {
+        if (ENV.QORE_TEST_ORACLE_NO_OOB) {
+            testSkip("QORE_TEST_ORACLE_NO_OOB is set; server or network path does not deliver out-of-band break");
+        }
         hash<auto> result = interruptExecuting("select a into n from " + SignalTable + " where a = 2 for update;",
-            True);
+            True, 10);
+        if (result.err == "QUEUE-TIMEOUT") {
+            oobTimedOut = True;
+        }
         assertTrue(result.cancelled, sprintf("the statement waiting on a row lock was cancelled (err: %s, desc: %s)",
             result.err, result.desc));
         assertRegex("ORA-01013", result.desc, sprintf("cancelled via OCIBreak with ORA-01013 (desc: %s)",
@@ -173,10 +233,455 @@ sub runStatement(Queue q, string connstr, string lock_sql, string sql) {
     /** The sleep is longer than the bound of the result wait, so it cannot end by itself before the test fails
     */
     testOracleSleepCancel() {
+        if (ENV.QORE_TEST_ORACLE_NO_OOB) {
+            testSkip("QORE_TEST_ORACLE_NO_OOB is set; server or network path does not deliver out-of-band break");
+        }
+        if (oobTimedOut) {
+            fail("out-of-band break timed out in the row lock test (see testOracleRowLockCancel()); set "
+                "QORE_TEST_ORACLE_NO_OOB=1 for a server without out-of-band break");
+        }
         hash<auto> result = interruptExecuting("dbms_session.sleep(" + (Timeout * 5) + ");");
         assertTrue(result.cancelled, sprintf("the sleeping statement was cancelled (err: %s, desc: %s)",
             result.err, result.desc));
         assertRegex("ORA-01013", result.desc, sprintf("cancelled via OCIBreak with ORA-01013 (desc: %s)",
             result.desc));
+    }
+
+    #! Deterministic cancel during piecewise LOB write (and before cancel-callback registration) via LD_PRELOAD shim
+    testPiecewiseLobWriteCancel() {
+        if (PlatformOS != "Linux") {
+            testSkip(sprintf("LD_PRELOAD shim test requires Linux (PlatformOS=%y)", PlatformOS));
+        }
+
+        string shimSrc = get_script_dir() + "/oracle-cancel-window-shim.cpp";
+        if (!is_file(shimSrc)) {
+            testSkip(sprintf("shim source %y not found", shimSrc));
+        }
+
+        TmpDir td("oracle-cancel-window-");
+        string shimSo = td.path + "/shim.so";
+        int rc;
+        string buildOut = backquote(sprintf("g++ -shared -fPIC -O1 -o %y %y -ldl 2>&1", shimSo, shimSrc), \rc);
+        if (rc != 0) {
+            testSkip(sprintf("g++ unavailable or failed to build preload shim (rc=%d: %s)", rc, trim(buildOut)));
+        }
+
+        string childScript = td.path + "/child.qr";
+        {
+            File f();
+            f.open2(childScript, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("%modern
+%no-child-restrictions
+%requires oracle
+
+Datasource ds(ENV.QORE_DB_CONNSTR_ORACLE);
+ds.open();
+on_exit ds.close();
+
+string tbl = 'qore_pw_cancel_' + ENV.W_MODE;
+try { ds.exec('drop table ' + tbl); } catch () {}
+ds.rollback();
+ds.exec('create table ' + tbl + ' (id number, b blob)');
+ds.commit();
+on_exit {
+    try { ds.rollback(); ds.exec('drop table ' + tbl); ds.commit(); } catch () {}
+}
+
+auto sid1 = ds.selectRow(\"select sys_context('userenv', 'sessionid') as sid from dual\").sid;
+ds.rollback();
+
+Program p(PO_NEW_STYLE | PO_REQUIRE_TYPES | PO_STRICT_ARGS);
+p.loadModule('oracle');
+p.parse('
+%modern
+string sub run_call(Datasource ds, string sql, *binary b) {
+    try {
+        if (exists b) {
+            ds.exec(sql, b);
+        } else {
+            ds.exec(sql);
+        }
+        return \"OK\";
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + \": \" + ex.desc;
+    }
+}
+', 'pw_child');
+
+SandboxManager sm();
+sm.setNetworkDefaultPolicy(True);
+sm.setFilesystemDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+sm.setRawDatasourcePolicy(True);
+%endif
+p.setSandboxManager(sm);
+
+binary big = binary(strmul('A', 100000));
+Queue q();
+{
+    File a();
+    a.open2(ENV.W_ARM, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+}
+bool lob = (ENV.W_MODE == 'piece');
+background sub () {
+    try {
+        string r = lob
+            ? p.callFunction('run_call', ds, 'insert into ' + tbl + ' values (1, %v)', big)
+            : p.callFunction('run_call', ds, 'insert into ' + tbl + ' (id) values (1)');
+        ds.rollback();
+        q.push(r);
+    } catch (hash<ExceptionInfo> ex) {
+        q.push('ROLLBACK-FAIL: ' + ex.err + ': ' + ex.desc);
+    }
+}();
+
+# opening a FIFO with O_RDWR does not wait for the shim
+File rf();
+rf.open2(ENV.W_FIFO, O_RDWR);
+# this object must stay open until the shim has read from the FIFO
+File af();
+af.open2(ENV.W_ACK_FIFO, O_RDWR);
+if (!rf.isDataAvailable(int(ENV.W_LIMIT ?? 25000))) {
+    # the background thread can be blocked: exit() does not wait for it
+    printf(\"NOT-REACHED:%s (%y)\\n\", ENV.W_MODE, q.size() ? q.get() : 'still running');
+    exit(3);
+}
+rf.readLine();
+sm.requestInterrupt();
+af.write(\"ok\\n\");
+
+string res;
+try {
+    res = q.get(25s);
+} catch (hash<ExceptionInfo> ex) {
+    printf(\"NO-RESULT:%s (%s: %s)\\n\", ENV.W_MODE, ex.err, ex.desc);
+    exit(4);
+}
+unlink(ENV.W_ARM);
+sm.clearInterrupt();
+if (res =~ /^ROLLBACK-FAIL:/ || res !~ /PROGRAM-INTERRUPTED|ORA-01013/) {
+    printf(\"FAIL: unexpected result: %s\\n\", res);
+    exit(2);
+}
+
+auto sid2 = ds.selectRow(\"select sys_context('userenv', 'sessionid') as sid from dual\").sid;
+if (sid2 != sid1) {
+    printf(\"FAIL: session changed (%y -> %y)\\n\", sid1, sid2);
+    exit(3);
+}
+ds.exec('insert into ' + tbl + ' values (2, %v)', big);
+ds.commit();
+int cnt = ds.selectRow('select count(*) as c from ' + tbl).c;
+if (cnt != 1) {
+    printf(\"FAIL: expected 1 row after rollback+insert, got %d\\n\", cnt);
+    exit(4);
+}
+printf(\"PASS:%s\\n\", ENV.W_MODE);
+");
+        }
+
+        foreach string mode in (("piece", "before")) {
+            string fifo = td.path + "/trig-" + mode + ".fifo";
+            string ackFifo = td.path + "/ack-" + mode + ".fifo";
+            string armFile = td.path + "/arm-" + mode;
+            assertEq(0, system(sprintf("mkfifo %y %y", fifo, ackFifo)),
+                sprintf("created FIFOs for mode=%s", mode));
+
+            string cmd = sprintf("LD_PRELOAD=%y W_MODE=%y W_FIFO=%y W_ACK_FIFO=%y W_ARM=%y %y --enable-debug %y 2>&1",
+                shimSo, mode, fifo, ackFifo, armFile, QORE_ARGV[0], childScript);
+            int childRc;
+            string out = backquote(cmd, \childRc);
+            assertEq(0, childRc, sprintf("deterministic cancel mode=%s exited 0 (out=%y)", mode, out));
+            assertRegex("PASS:" + mode, out, sprintf("deterministic cancel mode=%s passed (out=%y)", mode, out));
+        }
+
+        # the child ends by itself if the shim is never reached
+        {
+            string fifo = td.path + "/trig-none.fifo";
+            string ackFifo = td.path + "/ack-none.fifo";
+            assertEq(0, system(sprintf("mkfifo %y %y", fifo, ackFifo)), "created FIFOs for mode=none");
+            int childRc;
+            string out = backquote(sprintf("LD_PRELOAD=%y W_MODE=none W_LIMIT=2000 W_FIFO=%y W_ACK_FIFO=%y W_ARM=%y "
+                "%y --enable-debug %y 2>&1", shimSo, fifo, ackFifo, td.path + "/arm-none", QORE_ARGV[0], childScript),
+                \childRc);
+            assertRegex("NOT-REACHED:none", out, "a shim that is not reached is reported");
+            assertNeq(0, childRc, "and the child fails");
+        }
+    }
+
+    #! An interrupt already pending before commit() or direct-path finish refuses the call without committing
+    testCommitInterruptBefore() {
+        Datasource ds(connstr);
+        Datasource observer(connstr);
+        ds.open();
+        observer.open();
+        on_exit {
+            ds.close();
+            observer.close();
+        }
+
+        string tbl = "qore_commit_pre_cancel";
+        try { observer.exec("drop table " + tbl + " purge"); observer.commit(); } catch () { observer.rollback(); }
+        observer.exec("create table " + tbl + " (id number primary key)");
+        observer.commit();
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            try { observer.exec("drop table " + tbl + " purge"); observer.commit(); } catch () {}
+        }
+
+        auto sid1 = ds.selectRow("select sys_context('userenv', 'sessionid') as sid from dual").sid;
+        ds.rollback();
+
+        Program p(PO_NEW_STYLE | PO_REQUIRE_TYPES | PO_STRICT_ARGS);
+        p.loadModule("oracle");
+        p.parse("
+%modern
+hash<auto> sub do_commit(Datasource ds) {
+    try {
+        ds.commit();
+        return {'cancelled': False};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'cancelled': True, 'err': ex.err, 'desc': ex.desc, 'arg': ex.arg};
+    }
+}
+hash<auto> sub do_bulk_end(Datasource ds) {
+    try {
+        ds.bulkLoadEnd(True);
+        return {'cancelled': False};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'cancelled': True, 'err': ex.err, 'desc': ex.desc, 'arg': ex.arg};
+    }
+}
+hash<auto> sub do_sql_commit(Datasource ds) {
+    try {
+        ds.exec('commit');
+        return {'cancelled': False};
+    } catch (hash<ExceptionInfo> ex) {
+        return {'cancelled': True, 'err': ex.err, 'desc': ex.desc, 'arg': ex.arg};
+    }
+}
+", "oracle_commit_pre_cancel");
+
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        p.setSandboxManager(sm);
+
+        # 1. Datasource::commit() refused when interrupt is already pending
+        ds.exec("insert into " + tbl + " values (1)");
+        sm.requestInterrupt();
+        hash<auto> res = p.callFunction("do_commit", ds);
+        sm.clearInterrupt();
+
+        assertTrue(res.cancelled, sprintf("pre-commit interrupt cancelled commit (res=%y)", res));
+        assertEq("PROGRAM-INTERRUPTED", res.err, "pre-commit interrupt raised PROGRAM-INTERRUPTED");
+        assertFalse(boolean(res.arg.commit_outcome_unknown),
+            "pre-commit refusal does not mark commit_outcome_unknown");
+        assertEq(0, observer.selectRow("select count(*) as c from " + tbl).c,
+            "observer sees 0 committed rows after pre-commit refusal");
+        observer.rollback();
+
+        ds.rollback();
+        auto sid2 = ds.selectRow("select sys_context('userenv', 'sessionid') as sid from dual").sid;
+        assertEq(sid1, sid2, "same Oracle session kept after pre-commit refusal");
+        ds.rollback();
+
+        # 2. Direct-path bulkLoadEnd(True) refused when interrupt is already pending (aborts instead of finishing)
+        if (ds.getCapabilities() & DBI_CAP_HAS_BULK_LOAD) {
+            assertTrue(ds.bulkLoadBegin(tbl, ("id",), NOTHING), "bulkLoadBegin succeeded");
+            ds.bulkLoadRows({"id": (2,)});
+            sm.requestInterrupt();
+            hash<auto> bres = p.callFunction("do_bulk_end", ds);
+            sm.clearInterrupt();
+
+            assertTrue(bres.cancelled, sprintf("pre-finish interrupt cancelled bulkLoadEnd (res=%y)", bres));
+            assertEq("PROGRAM-INTERRUPTED", bres.err, "pre-finish interrupt raised PROGRAM-INTERRUPTED");
+            assertFalse(boolean(bres.arg.commit_outcome_unknown),
+                "pre-finish refusal does not mark commit_outcome_unknown");
+            assertEq(0, observer.selectRow("select count(*) as c from " + tbl).c,
+                "observer sees 0 committed rows after pre-finish refusal");
+            observer.rollback();
+        }
+
+        # 3. SQL text COMMIT refused when interrupt is already pending
+        ds.exec("insert into " + tbl + " values (3)");
+        sm.requestInterrupt();
+        hash<auto> sres = p.callFunction("do_sql_commit", ds);
+        sm.clearInterrupt();
+
+        assertTrue(sres.cancelled, sprintf("pre-sql-commit interrupt cancelled commit (res=%y)", sres));
+        assertEq("PROGRAM-INTERRUPTED", sres.err, "pre-sql-commit interrupt raised PROGRAM-INTERRUPTED");
+        assertFalse(boolean(sres.arg.commit_outcome_unknown),
+            "pre-sql-commit refusal does not mark commit_outcome_unknown");
+        assertEq(0, observer.selectRow("select count(*) as c from " + tbl).c,
+            "observer sees 0 committed rows after pre-sql-commit refusal");
+        observer.rollback();
+        ds.rollback();
+    }
+
+    #! An interrupt arriving during commit() or direct-path finish must not cancel the in-flight commit
+    testCommitInterruptDuring() {
+        if (PlatformOS != "Linux") {
+            testSkip(sprintf("LD_PRELOAD shim test requires Linux (PlatformOS=%y)", PlatformOS));
+        }
+
+        string shimSrc = get_script_dir() + "/oracle-cancel-window-shim.cpp";
+        if (!is_file(shimSrc)) {
+            testSkip(sprintf("shim source %y not found", shimSrc));
+        }
+
+        TmpDir td("oracle-commit-cancel-");
+        string shimSo = td.path + "/shim.so";
+        int rc;
+        string buildOut = backquote(sprintf("g++ -shared -fPIC -O1 -o %y %y -ldl 2>&1", shimSo, shimSrc), \rc);
+        if (rc != 0) {
+            testSkip(sprintf("g++ unavailable or failed to build preload shim (rc=%d: %s)", rc, trim(buildOut)));
+        }
+
+        string childScript = td.path + "/child.qr";
+        {
+            File f();
+            f.open2(childScript, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("%modern
+%no-child-restrictions
+%requires oracle
+
+Datasource ds(ENV.QORE_DB_CONNSTR_ORACLE);
+Datasource observer(ENV.QORE_DB_CONNSTR_ORACLE);
+ds.open();
+observer.open();
+on_exit {
+    ds.close();
+    observer.close();
+}
+
+string tbl = 'qore_cm_cancel_' + ENV.W_MODE;
+try { observer.exec('drop table ' + tbl + ' purge'); observer.commit(); } catch () { observer.rollback(); }
+observer.exec('create table ' + tbl + ' (id number primary key)');
+observer.commit();
+on_exit {
+    try { ds.rollback(); } catch () {}
+    try { observer.exec('drop table ' + tbl + ' purge'); observer.commit(); } catch () {}
+}
+
+Program p(PO_NEW_STYLE | PO_REQUIRE_TYPES | PO_STRICT_ARGS);
+p.loadModule('oracle');
+p.parse('
+%modern
+string sub run_commit(Datasource ds, string mode) {
+    try {
+        if (mode == \"bulk_finish\") {
+            ds.bulkLoadEnd(True);
+        } else if (mode == \"sql_commit\") {
+            ds.exec(\"commit\");
+        } else {
+            ds.commit();
+        }
+        return \"OK\";
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + \": \" + ex.desc;
+    }
+}
+', 'cm_child');
+
+SandboxManager sm();
+sm.setNetworkDefaultPolicy(True);
+sm.setFilesystemDefaultPolicy(True);
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+sm.setRawDatasourcePolicy(True);
+%endif
+p.setSandboxManager(sm);
+
+bool bulk = (ENV.W_MODE == 'bulk_finish');
+if (bulk && !(ds.getCapabilities() & DBI_CAP_HAS_BULK_LOAD)) {
+    printf(\"SKIP:%s\\n\", ENV.W_MODE);
+    exit(0);
+}
+
+Queue q();
+background sub () {
+    try {
+        if (bulk) {
+            ds.bulkLoadBegin(tbl, ('id',), NOTHING);
+            ds.bulkLoadRows({'id': (1,)});
+        } else {
+            ds.exec('insert into ' + tbl + ' values (1)');
+        }
+        {
+            File a();
+            a.open2(ENV.W_ARM, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        }
+        q.push(p.callFunction('run_commit', ds, ENV.W_MODE));
+    } catch (hash<ExceptionInfo> ex) {
+        q.push('SETUP-FAIL: ' + ex.err + ': ' + ex.desc);
+    }
+}();
+
+# opening a FIFO with O_RDWR does not wait for the shim
+File rf();
+rf.open2(ENV.W_FIFO, O_RDWR);
+# this object must stay open until the shim has read from the FIFO
+File af();
+af.open2(ENV.W_ACK_FIFO, O_RDWR);
+if (!rf.isDataAvailable(int(ENV.W_LIMIT ?? 25000))) {
+    # the background thread can be blocked: exit() does not wait for it
+    printf(\"NOT-REACHED:%s (%y)\\n\", ENV.W_MODE, q.size() ? q.get() : 'still running');
+    exit(3);
+}
+rf.readLine();
+sm.requestInterrupt();
+af.write(\"ok\\n\");
+
+string res;
+try {
+    res = q.get(25s);
+} catch (hash<ExceptionInfo> ex) {
+    printf(\"NO-RESULT:%s (%s: %s)\\n\", ENV.W_MODE, ex.err, ex.desc);
+    exit(4);
+}
+unlink(ENV.W_ARM);
+
+if (res != 'OK') {
+    printf(\"FAIL: commit did not succeed: %s\\n\", res);
+    exit(2);
+}
+if (is_file(ENV.W_BREAK_FILE)) {
+    printf(\"FAIL: OCIBreak was invoked during %s\\n\", ENV.W_MODE);
+    exit(3);
+}
+if (!sm.isInterruptRequested()) {
+    printf(\"FAIL: interrupt flag was cleared\\n\");
+    exit(4);
+}
+sm.clearInterrupt();
+
+int cnt = observer.selectRow('select count(*) as c from ' + tbl).c;
+observer.rollback();
+if (cnt != 1) {
+    printf(\"FAIL: expected 1 committed row, got %d\\n\", cnt);
+    exit(5);
+}
+printf(\"PASS:%s\\n\", ENV.W_MODE);
+");
+        }
+
+        foreach string mode in (("commit", "bulk_finish", "sql_commit")) {
+            string fifo = td.path + "/trig-" + mode + ".fifo";
+            string ackFifo = td.path + "/ack-" + mode + ".fifo";
+            string armFile = td.path + "/arm-" + mode;
+            string breakFile = td.path + "/break-" + mode;
+            assertEq(0, system(sprintf("mkfifo %y %y", fifo, ackFifo)),
+                sprintf("created FIFOs for mode=%s", mode));
+
+            string cmd = sprintf("LD_PRELOAD=%y W_MODE=%y W_FIFO=%y W_ACK_FIFO=%y W_ARM=%y W_BREAK_FILE=%y %y --enable-debug %y 2>&1",
+                shimSo, mode, fifo, ackFifo, armFile, breakFile, QORE_ARGV[0], childScript);
+            int childRc;
+            string out = backquote(cmd, \childRc);
+            assertEq(0, childRc, sprintf("commit interrupt during mode=%s exited 0 (out=%y)", mode, out));
+            assertRegex("(PASS|SKIP):" + mode, out, sprintf("commit interrupt during mode=%s passed (out=%y)", mode, out));
+        }
     }
 }

@@ -1,0 +1,575 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires oracle
+
+%exec-class OracleResponseSizeTest
+
+class OracleResponseSizeTest inherits QUnit::Test {
+    private {
+        *string connstr;
+    }
+
+    constructor() : QUnit::Test("OracleResponseSizeTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE ?? ENV.QORE_DB_CONNSTR;
+        addTestCase("option registration and validation", \testOptionValidation());
+        addTestCase("max_response_size boundary on VARCHAR2, BLOB, CLOB, and SQLStatement", \testResponseSizeBoundary());
+        addTestCase("nested CURSOR(), Oracle OBJECT/COLLECTION (string & LOB), and lowered limit on open SQLStatement",
+            \testNestedCursorObjectAndLoweredLimit());
+        addTestCase("the count of result sets given as statements", \testStatementResultSets());
+        addTestCase("a result with exactly the size of the limit", \testExactLimit());
+        addTestCase("dates, timestamps, and intervals in objects and collections", \testObjectDates());
+        addTestCase("LOBs in objects and collections", \testObjectLobs());
+        addTestCase("connection remains usable after DBI:ORACLE:RESPONSE-SIZE-ERROR", \testConnectionRecovery());
+        addTestCase("SQLStatement open during ds.rollback/commit/close and DatasourcePool (no deadlock)",
+            \testSqlStatementOpenDuringDatasourceLifecycle());
+        set_return_value(main());
+    }
+
+    private Datasource openDs(*int limit) {
+        if (!connstr.val()) {
+            testSkip("no Oracle connection string (set QORE_DB_CONNSTR_ORACLE)");
+        }
+        Datasource ds(connstr);
+        if (exists limit) {
+            ds.setOption("max_response_size", limit);
+        }
+        ds.open();
+        return ds;
+    }
+
+    testOptionValidation() {
+        hash<auto> opts = dbi_get_driver_options("oracle");
+        assertTrue(opts.hasKey("max_response_size"), "max_response_size option is registered");
+        assertFalse(opts.max_response_size.sensitive, "max_response_size is not sensitive");
+
+        Datasource ds = openDs();
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        assertEq(0, ds.getOption("max_response_size"), "default max_response_size is 0");
+        ds.setOption("max_response_size", 4096);
+        assertEq(4096, ds.getOption("max_response_size"), "set/get positive max_response_size");
+        ds.setOption("max_response_size", "8192");
+        assertEq(8192, ds.getOption("max_response_size"), "set/get integer string max_response_size");
+        ds.setOption("max_response_size", 0);
+        assertEq(0, ds.getOption("max_response_size"), "reset max_response_size to 0");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", -1);
+        }, NOTHING, "negative max_response_size raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", "abc");
+        }, NOTHING, "non-integer string 'abc' raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", "10M");
+        }, NOTHING, "suffixed string '10M' raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", "");
+        }, NOTHING, "empty string raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", "-5");
+        }, NOTHING, "negative string raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", 1.5);
+        }, NOTHING, "float value raises ORACLE-OPTION-ERROR");
+        assertThrows("ORACLE-OPTION-ERROR", sub () {
+            ds.setOption("max_response_size", True);
+        }, NOTHING, "boolean value raises ORACLE-OPTION-ERROR");
+    }
+
+    testResponseSizeBoundary() {
+        Datasource ds = openDs(0);
+        string tname = sprintf("t_ora_resp_%d", getpid());
+        on_exit {
+            try {
+                ds.setOption("max_response_size", 0);
+                ds.exec("DROP TABLE " + tname);
+                ds.commit();
+            } catch () {
+                try { ds.rollback(); } catch () {}
+            }
+            ds.close();
+        }
+
+        ds.exec(sprintf("CREATE TABLE %s (id NUMBER PRIMARY KEY, s VARCHAR2(200), b BLOB, c CLOB)", tname));
+        string s100 = strmul("a", 100);
+        binary b100k = binary(strmul("B", 100 * 1024));
+        string c100k = strmul("C", 100 * 1024);
+        for (int i = 1; i <= 5; ++i) {
+            ds.exec(sprintf("INSERT INTO %s (id, s, b, c) VALUES (%%v, %%v, %%v, %%v)", tname),
+                i, s100, i == 1 ? b100k : binary("small"), i == 1 ? c100k : "small");
+        }
+        ds.commit();
+
+        # VARCHAR2: 100 bytes + 8 bytes cell overhead = 108 bytes per row; 5 rows = 540 bytes
+        ds.setOption("max_response_size", 540);
+        hash<auto> r_ok = ds.select(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        assertEq(5, r_ok.s.size(), "select() at exact boundary (540 bytes) succeeds");
+
+        list<auto> rh_ok = ds.selectRows(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        assertEq(5, rh_ok.size(), "selectRows() at exact boundary (540 bytes) succeeds");
+
+        ds.setOption("max_response_size", 539);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*539", sub () {
+            ds.select(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        }, NOTHING, "select() 1 byte over limit raises DBI:ORACLE:RESPONSE-SIZE-ERROR");
+
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*539", sub () {
+            ds.selectRows(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        }, NOTHING, "selectRows() 1 byte over limit raises DBI:ORACLE:RESPONSE-SIZE-ERROR");
+
+        # selectRow(): 108 bytes exact passes, 107 fails
+        ds.setOption("max_response_size", 108);
+        *hash<auto> row_ok = ds.selectRow(sprintf("SELECT s FROM %s WHERE id = 1", tname));
+        assertEq(s100, row_ok.s, "selectRow() at exact boundary (108 bytes) succeeds");
+
+        ds.setOption("max_response_size", 107);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*107", sub () {
+            ds.selectRow(sprintf("SELECT s FROM %s WHERE id = 1", tname));
+        }, NOTHING, "selectRow() 1 byte over limit raises DBI:ORACLE:RESPONSE-SIZE-ERROR");
+
+        # BLOB (100 KiB + 8 = 102408): exact passes, 1 byte under aborts streaming OCILobRead
+        ds.setOption("max_response_size", 100 * 1024 + 8);
+        *hash<auto> b_ok = ds.selectRow(sprintf("SELECT b FROM %s WHERE id = 1", tname));
+        assertEq(b100k, b_ok.b, "100 KiB BLOB at exact boundary succeeds");
+
+        ds.setOption("max_response_size", 100 * 1024 + 7);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size", sub () {
+            ds.selectRow(sprintf("SELECT b FROM %s WHERE id = 1", tname));
+        }, NOTHING, "100 KiB BLOB 1 byte over limit aborts streaming OCILobRead");
+
+        # CLOB (100 KiB + 8 = 102408): exact passes, 1 byte under aborts streaming OCILobRead
+        ds.setOption("max_response_size", 100 * 1024 + 8);
+        *hash<auto> c_ok = ds.selectRow(sprintf("SELECT c FROM %s WHERE id = 1", tname));
+        assertEq(c100k, c_ok.c, "100 KiB CLOB at exact boundary succeeds");
+
+        ds.setOption("max_response_size", 100 * 1024 + 7);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size", sub () {
+            ds.selectRow(sprintf("SELECT c FROM %s WHERE id = 1", tname));
+        }, NOTHING, "100 KiB CLOB 1 byte over limit aborts streaming OCILobRead");
+
+        # SQLStatement cumulative limit and re-execution reset
+        ds.setOption("max_response_size", 250);
+        SQLStatement stmt(ds);
+        stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        stmt.exec();
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*250", sub () {
+            stmt.fetchRows(-1);
+        }, NOTHING, "SQLStatement fetchRows() enforces max_response_size");
+        stmt.close();
+
+        # Re-executing an SQLStatement resets response_bytes to 0
+        ds.setOption("max_response_size", 150);
+        SQLStatement stmt2(ds);
+        stmt2.prepare(sprintf("SELECT s FROM %s WHERE id = 1", tname));
+        stmt2.exec();
+        list<auto> r1 = stmt2.fetchRows(-1);
+        assertEq(1, r1.size(), "first SQLStatement execution succeeds within 150 bytes");
+        stmt2.exec();
+        list<auto> r2 = stmt2.fetchRows(-1);
+        assertEq(1, r2.size(), "second SQLStatement execution resets response_bytes and succeeds");
+        stmt2.close();
+
+        # Columnar select path (numeric column) enforces max_response_size
+        ds.setOption("max_response_size", 40);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*40", sub () {
+            ds.selectColumnar(sprintf("SELECT id FROM %s ORDER BY id", tname));
+        }, NOTHING, "selectColumnar() on numeric column enforces max_response_size");
+    }
+
+    testNestedCursorObjectAndLoweredLimit() {
+        Datasource ds = openDs(0);
+        int pid = getpid();
+        string tname = sprintf("t_ora_r2_%d", pid);
+        string obj_str_type = sprintf("o_ora_str_%d", pid);
+        string obj_lob_type = sprintf("o_ora_lob_%d", pid);
+        string coll_type = sprintf("c_ora_str_%d", pid);
+        string coll_num_type = sprintf("c_ora_num_%d", pid);
+        on_exit {
+            try {
+                ds.setOption("max_response_size", 0);
+                try { ds.exec("DROP TABLE " + tname); } catch () {}
+                try { ds.exec("DROP TYPE " + coll_type); } catch () {}
+                try { ds.exec("DROP TYPE " + coll_num_type); } catch () {}
+                try { ds.exec("DROP TYPE " + obj_lob_type); } catch () {}
+                try { ds.exec("DROP TYPE " + obj_str_type); } catch () {}
+                ds.commit();
+            } catch () {
+                try { ds.rollback(); } catch () {}
+            }
+            ds.close();
+        }
+
+        ds.exec(sprintf("CREATE TABLE %s (id NUMBER PRIMARY KEY, s VARCHAR2(200), b BLOB)", tname));
+        string s100 = strmul("n", 100);
+        binary b50k = binary(strmul("L", 50 * 1024));
+        for (int i = 1; i <= 5; ++i) {
+            ds.exec(sprintf("INSERT INTO %s (id, s, b) VALUES (%%v, %%v, %%v)", tname),
+                i, s100, i == 1 ? b50k : binary("tiny"));
+        }
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (val VARCHAR2(200))", obj_str_type));
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (val BLOB)", obj_lob_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF VARCHAR2(200)", coll_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF NUMBER", coll_num_type));
+        ds.commit();
+
+        # 1. Nested CURSOR() over 5 rows: each single cursor (~108 bytes) is below 300,
+        #    but the cumulative sum across all 5 rows (>540 bytes) exceeds 300
+        ds.setOption("max_response_size", 300);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*300", sub () {
+            ds.selectRows(sprintf("SELECT id, CURSOR(SELECT s FROM %s i WHERE i.id = o.id) AS cur "
+                "FROM %s o ORDER BY id", tname, tname));
+        }, NOTHING, "nested CURSOR() cumulative sum across rows exceeds max_response_size");
+
+        # Verify the same nested cursor query succeeds when limit is large enough
+        ds.setOption("max_response_size", 2000);
+        list<auto> cur_ok = ds.selectRows(sprintf("SELECT id, CURSOR(SELECT s FROM %s i WHERE i.id = o.id) AS cur "
+            "FROM %s o ORDER BY id", tname, tname));
+        assertEq(5, cur_ok.size(), "nested CURSOR() succeeds within 2000-byte limit");
+
+        # 2a. Oracle OBJECT with a string exceeding max_response_size
+        ds.setOption("max_response_size", 80);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*80", sub () {
+            ds.selectRow(sprintf("SELECT %s(s) AS obj FROM %s WHERE id = 1", obj_str_type, tname));
+        }, NOTHING, "Oracle OBJECT with 100-byte string exceeds 80-byte limit");
+
+        # 2b. Oracle OBJECT with a 50 KiB BLOB exceeding max_response_size (rejected before preallocate)
+        ds.setOption("max_response_size", 1024);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*1024", sub () {
+            ds.selectRow(sprintf("SELECT %s(b) AS obj FROM %s WHERE id = 1", obj_lob_type, tname));
+        }, NOTHING, "Oracle OBJECT with 50 KiB BLOB exceeds 1024-byte limit");
+
+        # 2c. Oracle COLLECTION with strings exceeding max_response_size
+        ds.setOption("max_response_size", 250);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*250", sub () {
+            ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT s FROM %s ORDER BY id) AS %s) AS col FROM dual",
+                tname, coll_type));
+        }, NOTHING, "Oracle COLLECTION of 5x100-byte strings exceeds 250-byte limit");
+
+        # 2d. NUMBER elements of a collection count with the size of their digits
+        ds.setOption("max_response_size", 120);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*120", sub () {
+            ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT 12345678901234567890 + id FROM %s) AS %s) AS col "
+                "FROM dual", tname, coll_num_type));
+        }, NOTHING, "Oracle COLLECTION of 5 numbers with 20 digits each does not fit into 120 bytes");
+        # five elements with 8 + 20 bytes each and the cell itself
+        ds.setOption("max_response_size", 300);
+        hash<auto> nums = ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT 12345678901234567890 + id FROM %s) "
+            "AS %s) AS col FROM dual", tname, coll_num_type));
+        assertEq(5, nums.col.size(), "Oracle COLLECTION of 5 numbers fits into 300 bytes");
+
+        # 3. Open SQLStatement whose max_response_size is lowered below already-fetched bytes (no underflow)
+        ds.setOption("max_response_size", 500);
+        SQLStatement stmt(ds);
+        stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+        stmt.exec();
+        list<auto> first2 = stmt.fetchRows(2);
+        assertEq(2, first2.size(), "fetch first 2 rows (216 bytes) within 500-byte limit");
+        ds.setOption("max_response_size", 100);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*100", sub () {
+            stmt.fetchRows(1);
+        }, NOTHING, "lowering max_response_size below already-fetched bytes refuses next row without underflow");
+        stmt.close();
+    }
+
+    #! Checks that the query succeeds with a limit of the given size and fails with one byte less
+    private checkSize(Datasource ds, int size, string sql, string label) {
+        on_exit ds.setOption("max_response_size", 0);
+        ds.setOption("max_response_size", size);
+        assertTrue(exists ds.selectRow(sql), label + " within the limit");
+        ds.setOption("max_response_size", size - 1);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sprintf("limit of %d bytes", size - 1), sub () {
+            ds.selectRow(sql);
+        }, NOTHING, label + " with one byte over the limit");
+    }
+
+    testStatementResultSets() {
+        Datasource ds = openDs(150);
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        string query = "select rpad('a', 100, 'a') s from dual";
+        stmt.prepare(sprintf("begin open :r1 for %s; open :r2 for %s; end;", query, query));
+        stmt.bindPlaceholders("resultset", "resultset");
+        stmt.exec();
+        hash<auto> h = stmt.getOutput();
+        SQLStatement rs1 = h.r1;
+        SQLStatement rs2 = h.r2;
+        on_exit rs2.close();
+        assertEq(1, rs1.fetchRows().size(), "the first result set fits into the limit");
+        # closing a result set does not start the count of the statement again
+        rs1.close();
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "limit of 150 bytes", \rs2.fetchRows(), NOTHING,
+            "both result sets together exceed the limit");
+
+        # a new statement in the object has its own count
+        for (int i = 0; i < 3; ++i) {
+            rs1.prepare(query);
+            rs1.exec();
+            assertEq(1, rs1.fetchRows().size(), "execution " + i);
+            rs1.close();
+        }
+
+        # and the next execution of the outer statement starts again
+        stmt.exec();
+        SQLStatement rs3 = stmt.getOutput().r1;
+        on_exit rs3.close();
+        assertEq(1, rs3.fetchRows().size(), "executed again");
+    }
+
+    testExactLimit() {
+        Datasource ds = openDs(0);
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        checkSize(ds, 100, "select rpad('a', 92, 'a') s from dual", "a string");
+        assertEq({"c": "", "b": binary()}, ds.selectRow("select empty_clob() c, empty_blob() b from dual"));
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, null n from dual", "a NULL at the end");
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, empty_clob() c from dual", "an empty CLOB at the end");
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, empty_blob() b from dual", "an empty BLOB at the end");
+        checkSize(ds, 50, "select to_clob(rpad('a', 42, 'a')) c from dual", "a CLOB");
+        checkSize(ds, 87, "select date '2026-01-02' a, timestamp '2026-01-02 03:04:05' b, "
+            "timestamp '2026-01-02 03:04:05 +01:00' c, interval '1-2' year to month d, "
+            "interval '1 02:03:04' day to second e from dual", "dates as columns");
+    }
+
+    testObjectDates() {
+        Datasource ds = openDs(0);
+        int pid = getpid();
+        string obj_type = sprintf("o_ora_dates_%d", pid);
+        string coll_type = sprintf("c_ora_dates_%d", pid);
+        string coll_ids_type = sprintf("c_ora_ids_%d", pid);
+        string coll_iym_type = sprintf("c_ora_iym_%d", pid);
+        on_exit {
+            foreach string type in ((obj_type, coll_type, coll_ids_type, coll_iym_type)) {
+                try { ds.exec("DROP TYPE " + type); } catch () {}
+            }
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (a DATE, b TIMESTAMP, c TIMESTAMP WITH TIME ZONE, "
+            "d TIMESTAMP WITH LOCAL TIME ZONE, e INTERVAL YEAR TO MONTH, f INTERVAL DAY TO SECOND)", obj_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF DATE", coll_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF INTERVAL DAY TO SECOND", coll_ids_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF INTERVAL YEAR TO MONTH", coll_iym_type));
+
+        # the values are the same as in columns
+        string values = "date '2026-01-02' a, timestamp '2026-01-02 03:04:05' b, "
+            "timestamp '2026-01-02 03:04:05 +01:00' c, interval '1-2' year to month e, "
+            "interval '1 02:03:04' day to second f";
+        hash<auto> columns = ds.selectRow("SELECT " + values + " FROM dual");
+        assertEq(1Y + 2M, columns.e);
+        hash<auto> obj = ds.selectRow(sprintf("SELECT %s(a, b, c, null, e, f) o FROM (SELECT %s FROM dual)", obj_type,
+            values)).o;
+        map assertEq(columns.$1, obj.($1.upr()) ?? obj.$1, "attribute " + $1), keys columns;
+
+        # 8 bytes for the object and for each attribute, and the values as in columns: 7, 11, 13, 13, 5, 11
+        checkSize(ds, 8 + 6 * 8 + 60, sprintf("SELECT %s(date '2026-01-02', timestamp '2026-01-02 03:04:05', "
+            "timestamp '2026-01-02 03:04:05 +01:00', timestamp '2026-01-02 03:04:05 +01:00', "
+            "interval '1-2' year to month, interval '1 02:03:04' day to second) o FROM dual", obj_type), "an object");
+        # a NULL has no value
+        checkSize(ds, 8 + 6 * 8 + 7, sprintf("SELECT %s(date '2026-01-02', null, null, null, null, null) o FROM dual",
+            obj_type), "an object with NULLs");
+        checkSize(ds, 8 + 3 * (8 + 7), sprintf("SELECT %s(date '2026-01-02', date '2026-01-03', date '2026-01-04') c "
+            "FROM dual", coll_type), "a collection of dates");
+        assertEq((1Y + 2M, 3M), ds.selectRow(sprintf("SELECT %s(interval '1-2' year to month, interval '3' month) c "
+            "FROM dual", coll_iym_type)).c, "a collection of intervals with years and months");
+        checkSize(ds, 8 + 2 * (8 + 5), sprintf("SELECT %s(interval '1-2' year to month, interval '3' month) c "
+            "FROM dual", coll_iym_type), "a collection of intervals with years and months");
+        checkSize(ds, 8 + 2 * (8 + 11), sprintf("SELECT %s(interval '1' day, interval '2' day) c FROM dual",
+            coll_ids_type), "a collection of intervals");
+    }
+
+    testObjectLobs() {
+        Datasource ds = openDs(0);
+        int pid = getpid();
+        string tname = sprintf("t_ora_lobs_%d", pid);
+        string obj_type = sprintf("o_ora_lobs_%d", pid);
+        string coll_type = sprintf("c_ora_lobs_%d", pid);
+        on_exit {
+            try { ds.exec("DROP TABLE " + tname); } catch () {}
+            foreach string type in ((obj_type, coll_type)) {
+                try { ds.exec("DROP TYPE " + type); } catch () {}
+            }
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        ds.exec(sprintf("CREATE TABLE %s (id NUMBER PRIMARY KEY, c CLOB, n NCLOB, b BLOB)", tname));
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (c CLOB, n NCLOB, b BLOB)", obj_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF CLOB", coll_type));
+
+        # more characters than one block of the reader, with characters of more than one byte at different offsets
+        string text = strmul("aé€", 30000);
+        binary bin = binary(strmul("L", 70000));
+        ds.exec(sprintf("INSERT INTO %s (id, c, n, b) VALUES (1, %%v, %%v, %%v)", tname), text, text, bin);
+        ds.exec(sprintf("INSERT INTO %s (id, c, n, b) VALUES (2, empty_clob(), empty_clob(), empty_blob())", tname));
+        ds.commit();
+
+        hash<auto> columns = ds.selectRow(sprintf("SELECT c, n, b FROM %s WHERE id = 1", tname));
+        assertEq(90000, columns.c.length());
+        assertEq(text, columns.c, "CLOB column");
+        assertEq(text, columns.n, "NCLOB column");
+        string obj_sql = sprintf("SELECT %s(c, n, b) o FROM %s WHERE id = ", obj_type, tname);
+        hash<auto> obj = ds.selectRow(obj_sql + "1").o;
+        assertEq(text, obj.C ?? obj.c, "CLOB attribute");
+        assertEq(text, obj.N ?? obj.n, "NCLOB attribute");
+        assertEq(bin, obj.B ?? obj.b, "BLOB attribute");
+        string coll_sql = sprintf("SELECT %s(c, c) c FROM %s WHERE id = 1", coll_type, tname);
+        assertEq((text, text), ds.selectRow(coll_sql).c, "CLOB elements");
+
+        # the bytes of the values are counted, not their characters
+        int size = text.size();
+        assertGt(90000, size, "characters with more than one byte");
+        checkSize(ds, 8 + 3 * 8 + 2 * size + 70000, obj_sql + "1", "an object with LOBs");
+        checkSize(ds, 8 + 2 * (8 + size), coll_sql, "a collection of CLOBs");
+
+        # empty LOBs are values, as in columns
+        hash<auto> empty = ds.selectRow(obj_sql + "2").o;
+        assertEq("", empty.C ?? empty.c, "empty CLOB attribute");
+        assertEq("", empty.N ?? empty.n, "empty NCLOB attribute");
+        assertEq(binary(), empty.B ?? empty.b, "empty BLOB attribute");
+        checkSize(ds, 8 + 3 * 8, obj_sql + "2", "an object with empty LOBs");
+    }
+
+    testConnectionRecovery() {
+        Datasource ds = openDs(50);
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sub () {
+            ds.select("SELECT RPAD('x', 100, 'x') AS s FROM dual");
+        }, NOTHING, "oversized query raises DBI:ORACLE:RESPONSE-SIZE-ERROR");
+        *hash<auto> ok = ds.selectRow("SELECT 1 AS ok FROM dual");
+        assertEq(1, ok.ok, "connection remains usable after DBI:ORACLE:RESPONSE-SIZE-ERROR");
+    }
+
+    testSqlStatementOpenDuringDatasourceLifecycle() {
+        # Verify that keeping SQLStatement open after RESPONSE-SIZE-ERROR and calling ds.rollback(),
+        # ds.commit(), ds.close(), or DatasourcePool::rollback() never deadlocks on the datasource lock.
+        Datasource setup_ds = openDs(0);
+        string tname = sprintf("t_ora_life_%d", getpid());
+        setup_ds.exec(sprintf("CREATE TABLE %s (id NUMBER PRIMARY KEY, s VARCHAR2(200))", tname));
+        string s100 = strmul("L", 100);
+        for (int i = 1; i <= 10; ++i) {
+            setup_ds.exec(sprintf("INSERT INTO %s (id, s) VALUES (%%v, %%v)", tname), i, s100);
+        }
+        setup_ds.commit();
+        setup_ds.close();
+        on_exit {
+            try {
+                Datasource c = openDs(0);
+                on_exit c.close();
+                c.exec("DROP TABLE " + tname);
+                c.commit();
+            } catch () {
+            }
+        }
+
+        code run_bounded = sub (string label, code fn) {
+            Queue done();
+            background sub () {
+                try {
+                    fn();
+                    done.push({"ok": True});
+                } catch (hash<ExceptionInfo> ex) {
+                    done.push({"ok": False, "ex": ex});
+                }
+            }();
+            hash<auto> res = done.get(15s);
+            assertTrue(res.ok, sprintf("%s completed without error/deadlock (ex=%y)", label, res.ex));
+        };
+
+        # 1. ds.rollback() with open SQLStatement after RESPONSE-SIZE-ERROR
+        run_bounded("ds.rollback() with open SQLStatement", sub () {
+            Datasource ds = openDs(250);
+            on_exit ds.close();
+            SQLStatement stmt(ds);
+            stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+            stmt.exec();
+            assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "lifecycle rollback: fetchRows exceeds limit");
+            ds.rollback();
+            assertEq(1, ds.selectRow("SELECT 1 AS ok FROM dual").ok, "lifecycle rollback: next query succeeds");
+        });
+
+        # 2. ds.commit() with open SQLStatement after RESPONSE-SIZE-ERROR (OCI keeps connection & tx intact)
+        run_bounded("ds.commit() with open SQLStatement", sub () {
+            Datasource ds = openDs(250);
+            on_exit ds.close();
+            SQLStatement stmt(ds);
+            stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+            stmt.exec();
+            assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "lifecycle commit: fetchRows exceeds limit");
+            ds.commit();
+            assertEq(2, ds.selectRow("SELECT 2 AS ok FROM dual").ok, "lifecycle commit: next query succeeds");
+        });
+
+        # 3. ds.close() with open SQLStatement after RESPONSE-SIZE-ERROR
+        run_bounded("ds.close() with open SQLStatement", sub () {
+            Datasource ds = openDs(250);
+            SQLStatement stmt(ds);
+            stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+            stmt.exec();
+            assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "lifecycle close: fetchRows exceeds limit");
+            assertThrows("DATASOURCE-TRANSACTION-EXCEPTION", sub () {
+                ds.close();
+            }, NOTHING, "lifecycle close: closing while in transaction rolls back cleanly without deadlock");
+            assertEq(3, ds.selectRow("SELECT 3 AS ok FROM dual").ok, "lifecycle close: next query succeeds");
+            ds.rollback();
+            ds.close();
+        });
+
+        # 4. DatasourcePool (max=1) with open SQLStatement: rollback returns connection to pool for another thread
+        run_bounded("DatasourcePool rollback + second thread acquisition", sub () {
+            hash<auto> parsed = parse_datasource(connstr);
+            DatasourcePool dsp({
+                "type": parsed.type,
+                "user": parsed.user,
+                "pass": parsed.pass,
+                "db": parsed.db,
+                "host": parsed.host,
+                "port": parsed.port,
+                "options": {"max_response_size": 250},
+                "min": 1,
+                "max": 1,
+            });
+            {
+                SQLStatement stmt(dsp);
+                stmt.prepare(sprintf("SELECT s FROM %s ORDER BY id", tname));
+                stmt.exec();
+                assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sub () {
+                    stmt.fetchRows(-1);
+                }, NOTHING, "lifecycle pool: fetchRows exceeds limit");
+                dsp.rollback();
+            }
+            Queue t2_q();
+            background sub () {
+                try {
+                    hash<auto> r = dsp.selectRow("SELECT 4 AS ok FROM dual");
+                    dsp.rollback();
+                    t2_q.push({"ok": True, "val": r.ok});
+                } catch (hash<ExceptionInfo> ex) {
+                    t2_q.push({"ok": False, "ex": ex});
+                }
+            }();
+            hash<auto> t2_res = t2_q.get(15s);
+            assertTrue(t2_res.ok, sprintf("lifecycle pool: second thread acquired connection (ex=%y)", t2_res.ex));
+            assertEq(4, t2_res.val, "lifecycle pool: second thread query returned 4");
+        });
+    }
+}

@@ -11,7 +11,7 @@
 %bcond_without docs
 %global _find_debuginfo_dwz_opts %{nil}
 Name: qore-oracle-module
-Version: 3.4.3
+Version: 3.5.0
 Release: 1%{?dist}
 Summary: Oracle database driver and extensions for Qore
 License: MIT AND LGPL-2.1-or-later
@@ -129,6 +129,7 @@ python3 -B -W error rpm/test_fixture.py -v
 python3 -B -W error rpm/run-tests.py --build-dir "$PWD/build"
 ORACLE_BUILD_DIR="$PWD/build" python3 -B -W error test/test_ocilib_utf8_length.py -v
 python3 -B -W error test/test_oracle_redact.py -v
+python3 -B -W error test/test_checked_hosts.py -v
 python3 -B -W error test/test_aq_notify_registry.py -v
 %endif
 %files
@@ -145,6 +146,12 @@ python3 -B -W error test/test_aq_notify_registry.py -v
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Fri Jan 01 2027 David Nichols <david@qore.org> - 3.5.0-1
+- Add the max_response_size option.
+- Bind and read NUMBER values in Oracle's binary format; bind relative dates as intervals.
+- Bind statements again after a failed bind or on a new session before they are executed.
+- Check the servers of connections from sandboxed code by the policy of the sandbox.
+
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 3.4.3-1
 - Report commits with an unknown outcome after a lost connection.
 - Fix a possible crash when the connection is lost in a direct path load.

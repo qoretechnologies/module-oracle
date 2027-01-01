@@ -175,7 +175,7 @@ boolean OCI_NumberConvertStr2(OCI_Library *pOCILib, OCI_Connection *con,  OCINum
         
        OCINumberFromText(con->err, (oratext *) ostr1, (ub4) osize1,
 			  (oratext *) ostr2, (ub4) osize2, 
-			  (oratext *) NULL,  (ub4) 0, num),
+			  (oratext *) "NLS_NUMERIC_CHARACTERS='.,'",  (ub4) 27, num),
 
        xsink
     )

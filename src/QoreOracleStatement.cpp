@@ -43,6 +43,7 @@ static bool oracle_columnar_decimal_metadata_supported(sb2 precision, sb1 scale)
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #endif
 
@@ -342,24 +343,41 @@ public:
         }
 
         if (column->ind == -1) {
+            if (column->stmt.getMaxResponseSize() > 0 && column->stmt.accountResponseBytes(8, xsink)) {
+                return -1;
+            }
             appendNull();
             return 0;
         }
 
         switch (kind) {
             case OracleColumnarKind::Int64:
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + sizeof(int64), xsink)) {
+                    return -1;
+                }
                 storage->int_values.push_back(column->buf.i8);
                 appendValid();
                 return 0;
 
             case OracleColumnarKind::Float64:
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + sizeof(double), xsink)) {
+                    return -1;
+                }
                 storage->float_values.push_back(column->buf.f8);
                 appendValid();
                 return 0;
 
             case OracleColumnarKind::Decimal128: {
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
+                if (column->stmt.getMaxResponseSize() > 0
+                        && column->stmt.accountResponseBytes(8 + nstr.size(), xsink)) {
+                    return -1;
+                }
                 QoreBufferDecimal128 value;
-                if (oracle_columnar_parse_decimal128((const char*)column->buf.ptr, column->precision,
+                if (oracle_columnar_parse_decimal128(nstr.c_str(), column->precision,
                         column->scale, name.c_str(), value, xsink)) {
                     return -1;
                 }
@@ -369,8 +387,14 @@ public:
             }
 
             case OracleColumnarKind::NumberOptimal: {
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
                 int64 value;
-                if (oracle_columnar_parse_int64((const char*)column->buf.ptr, value)) {
+                if (oracle_columnar_parse_int64(nstr.c_str(), value)) {
+                    if (column->stmt.getMaxResponseSize() > 0
+                            && column->stmt.accountResponseBytes(8 + nstr.size(), xsink)) {
+                        return -1;
+                    }
                     storage->int_values.push_back(value);
                     appendValid();
                     return 0;
@@ -614,11 +638,18 @@ int QoreOracleSimpleStatement::exec(const char* sql, unsigned len, ExceptionSink
         return -1;
     }
 
-    int status;
+    int status = OCI_ERROR;
+    bool cancelled = false;
     {
         // Register cancel callback for interruptible execution
         QoreOracleCancelHelper cancel_helper(conn.svchp, conn.errhp);
-        status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, 1, 0, 0, 0, OCI_DEFAULT);
+        cancelled = cancel_helper.checkCancel(xsink, "executing Oracle statement");
+        if (!cancelled) {
+            status = OCIStmtExecute(conn.svchp, stmthp, conn.errhp, 1, 0, 0, 0, OCI_DEFAULT);
+        }
+    }
+    if (cancelled) {
+        return -1;
     }
     return conn.checkerr(status, "QoreOracleSimpleStatement::exec", xsink);
 }
@@ -667,6 +698,48 @@ QoreHashNode* QoreOracleStatement::fetchRow(OraResultSet& resultset, ExceptionSi
     return h.release();
 }
 
+void QoreOracleStatement::recordCursors(OraResultSet& resultset) {
+    if (!cursor_shape) {
+        return;
+    }
+    // duplicate column names get the same suffixes as in the result
+    std::set<std::string> keys;
+    for (OraColumnBuffer* col : resultset.clist) {
+        std::string key = col->name.c_str();
+        for (unsigned num = 1; !keys.insert(key).second; ++num) {
+            key = std::string(col->name.c_str()) + "_" + std::to_string(num);
+        }
+        if (col->dtype == SQLT_RSET) {
+            std::unique_ptr<OraCursorShape>& shape = cursor_shape->cursors[key];
+            if (!shape) {
+                shape = std::make_unique<OraCursorShape>();
+            }
+            col->cursor_shape = shape.get();
+        }
+    }
+}
+
+QoreValue QoreOracleStatement::readLob(OCILobLocator* lobp, bool clob, ExceptionSink* xsink) {
+    const int64 limit = getMaxResponseSize();
+    const uint64_t before = getRemainingResponseBytes();
+    uint64_t remaining = before;
+    uint64_t* rem = limit > 0 ? &remaining : nullptr;
+
+    ValueHolder rv(xsink);
+    if (clob) {
+        rv = getData()->readClob(lobp, getEncoding(), xsink, rem, limit);
+    } else {
+        rv = getData()->readBlob(lobp, xsink, rem, limit);
+    }
+    if (*xsink) {
+        return QoreValue();
+    }
+    if (rem) {
+        consumeResponseBytes(before - remaining);
+    }
+    return rv.release();
+}
+
 QoreListNode* QoreOracleStatement::fetchRows(ExceptionSink* xsink) {
     OraResultSetHelper resultset(*this, "QoreOracleStatement::fetchRows():params", xsink);
     if (*xsink) {
@@ -698,6 +771,7 @@ QoreListNode* QoreOracleStatement::fetchRows(OraResultSet& resultset, int rows, 
     if (resultset.define("QoreOracleStatement::fetchRows():define", xsink)) {
         return nullptr;
     }
+    recordCursors(resultset);
 
     // now finally fetch the data
     int row_count = 0;
@@ -808,8 +882,10 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
         return nullptr;
 
     // setup temporary row to accept values
-    if (resultset.define("QoreOracleStatement::fetchColumns():define", xsink))
+    if (resultset.define("QoreOracleStatement::fetchColumns():define", xsink)) {
         return nullptr;
+    }
+    recordCursors(resultset);
 
     int num_rows = 0;
 
@@ -865,6 +941,11 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
             l->push(n, xsink);
             if (*xsink)
                 break;
+        }
+        // a value that cannot be read ends the fetch: a read that finds the connection lost can end with the
+        // columns of the statement deleted, so that neither the columns nor the statement handle are used again
+        if (*xsink) {
+            break;
         }
 
         ++num_rows;

@@ -7,7 +7,7 @@
     When columns are duplicated in select statements, the duplicated columns are renamed by the driver with an
     underscore and a numerix suffix (<i>column</i><tt>_</tt><i>#</i>) as follows:
     @code{.py}
-hash<auto> h = ds.select("select a.id, b.id, c.id from a, b, c where a.id = b.id = c.id");
+hash<auto> h = ds.selectRow("select a.id, b.id, c.id from a, b, c where a.id = b.id and b.id = c.id");
     @endcode
 
     Would return a result as follows (assuming 1 row in each table with \a id = 1):
@@ -103,7 +103,7 @@ int rows = ds.exec("merge into merge_target t using (select %v as id, %v as val,
 
     Let's assume follwing data:
 
-    @code{.py}
+    @code{.sql}
     create table str_test (
         str_char char(10),
         str_var  varchar2(10),
@@ -116,7 +116,9 @@ int rows = ds.exec("merge into merge_target t using (select %v as id, %v as val,
 
     @code{.py}
     printf("%N\n", ds.select("select * from str_test"));
+    @endcode
 
+    @code{.txt}
     hash: (3 members)
       str_char : list: (1 element)
         [0]="foo       "
@@ -134,7 +136,7 @@ int rows = ds.exec("merge into merge_target t using (select %v as id, %v as val,
     mandatory to avoid values with full allocated buffer (like strings with
     512 spaces at the end).
 
-    @code{.py}
+    @code{.sql}
     -- sample PL/SQL procedure
     create or replace procedure p_str_test(
         o_str_char out str_test.str_char%type,
@@ -152,7 +154,9 @@ int rows = ds.exec("merge into merge_target t using (select %v as id, %v as val,
 
     @code{.py}
     printf("%N\n", ds.exec("begin p_str_test(:str_char, :str_var, :str_vars); end;"));
+    @endcode
 
+    @code{.txt}
     hash: (3 members)
       str_char : "foo"
       str_var : "foo"

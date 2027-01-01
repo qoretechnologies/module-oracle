@@ -23,11 +23,11 @@ DEALINGS IN THE SOFTWARE.
 */
 
 %modern
-%requires qore >= 0.8.10
+%requires qore >= 3.0
 %requires oracle
 
 module OracleExtensions {
-    version = "1.1";
+    version = "1.3";
     desc = "Extended functionality for Oracle Db driver";
     author = "Petr Vanek";
     url = "http://qore.org";
@@ -229,7 +229,7 @@ ds.outputDisable();
 
 will print out:
 
-@code
+@code{.txt}
    RESULT: "foo
 111
 20130301151736
@@ -241,6 +241,16 @@ hey, it's server here
 */
 
 /** @page oracleextensionsreleasenotes OracleExtensions Release Notes
+
+    @section oracleextensionsv13 OracleExtensions 1.3
+    - Implemented the Qore 3.0 @ref Qore::SQL::AbstractDatasource abstract methods (\c selectTyped(),
+      \c vselectTyped(), \c selectRowsTyped(), \c vselectRowsTyped()), fixed variadic and nullable-list
+      signatures on \c beginTransaction(), \c exec(), \c vexec(), \c select(), \c vselect(), \c selectRow(),
+      \c vselectRow(), \c selectRows(), \c vselectRows(), and \c getDBEncoding() so \c OracleDatasource and
+      \c OracleDatasourcePool can be instantiated under Qore 3.0, and forwarded all non-abstract
+      @ref Qore::SQL::AbstractDatasource methods (columnar select, bulk load, options, capabilities,
+      connection name, transaction ID, statement/datasource factories, and mutation observers) to the
+      wrapped datasource or pool.
 
     @section oracleextensionsv12 OracleExtensions 1.2
     - The instrumentation base supports both Datasource and DatasourcePool.
@@ -373,27 +383,74 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     *string getUserName() { return m_ds.getUserName(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
-    any getServerVersion() { return m_ds.getServerVersion(); }
+    auto getServerVersion() { return m_ds.getServerVersion(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     *string getPassword() { return m_ds.getPassword(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
-    hash getConfigHash() { return m_ds.getConfigHash(); }
+    hash<auto> getConfigHash() { return m_ds.getConfigHash(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     *int getPort() { return m_ds.getPort(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     string getConfigString() { return m_ds.getConfigString(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
-    any getClientVersion() { return m_ds.getClientVersion(); }
+    auto getClientVersion() { return m_ds.getClientVersion(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     *string getOSEncoding() { return m_ds.getOSEncoding(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     string getDriverName() { return m_ds.getDriverName(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
-    string getDBEncoding() { return m_ds.getDBEncoding(); }
+    *string getDBEncoding() { return m_ds.getDBEncoding(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     *string getHostName() { return m_ds.getHostName(); }
     #! AbstractDatasource implementation for Datasource and DatasourcePool
     bool inTransaction() { return m_ds.inTransaction(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    string getMaskedDescription() { return m_ds.getMaskedDescription(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    *string getConnectionName() { return m_ds.getConnectionName(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    AbstractDatasource newDatasource() { return m_ds.newDatasource(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    AbstractDatasource newPool(softint min = 3, softint max = 10) { return m_ds.newPool(min, max); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    int currentThreadTransactionId() { return m_ds.currentThreadTransactionId(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    AbstractSQLStatement getSQLStatement() { return m_ds.getSQLStatement(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    hash<auto> getOptionHash() { return m_ds.getOptionHash(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    auto getOption(string option) { return m_ds.getOption(option); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    string getDriverRealName() { return m_ds.getDriverRealName(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    int getCapabilities() { return m_ds.getCapabilities(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing setMutationObserver(code<*hash<SqlMutationDecisionInfo>(hash<SqlMutationEventInfo>)> observer,
+            int event_mask = SQL_MUTATION_MASK_DEFAULT, auto arg) {
+        m_ds.setMutationObserver(observer, event_mask, arg);
+    }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing clearMutationObserver() { m_ds.clearMutationObserver(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    bool hasMutationObserver() { return m_ds.hasMutationObserver(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing pushMutationDeclaration(hash<SqlMutationInfo> info) { m_ds.pushMutationDeclaration(info); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing popMutationDeclaration() { m_ds.popMutationDeclaration(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    *hash<SqlMutationInfo> getMutationDeclaration() { return m_ds.getMutationDeclaration(); }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    bool reportMutationStreamBegin(int declared_bytes = 0) {
+        return m_ds.reportMutationStreamBegin(declared_bytes);
+    }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    bool reportMutationStreamProgress(int consumed_bytes) {
+        return m_ds.reportMutationStreamProgress(consumed_bytes);
+    }
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    bool reportMutationStreamEnd(int consumed_bytes, bool ok = True) {
+        return m_ds.reportMutationStreamEnd(consumed_bytes, ok);
+    }
 
     #! Set app info by wrapped Datasource/Pool object
     setAppInfoCallback(*string oraclient, *string oramodule, *string oraaction) {
@@ -406,6 +463,12 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     #! A backend provided m_ds.currentThreadInTransaction() for wrappeed Datasource/Pool
     bool currentThreadInTransaction() {
         return m_ds.currentThreadInTransaction();
+    }
+
+    #! Start new transaction with automatic Application info set
+    nothing beginTransaction() {
+        m_ds.beginTransaction();
+        setAutomaticDBInfo(NOTHING, False);
     }
 
     #! Start new transaction with Application info set as strings or with potential automatic Application info set
@@ -421,10 +484,11 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     */
     nothing beginTransaction(*string client, *string module, *string action) {
         m_ds.beginTransaction();
-        if (client || module || action)
+        if (client || module || action) {
             setAppInfo(client, module, action, False);
-        else
+        } else {
             setAutomaticDBInfo(NOTHING, False);
+        }
     }
 
     #! Start new transaction with Application info set as object
@@ -439,21 +503,43 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         setAppInfo(info, False);
     }
 
+    #! bulkLoadBegin with automatic approach of getting application info
+    bool bulkLoadBegin(string table, list<string> columns, *hash<auto> options) {
+        bool doRollback = setAutomaticDBInfo();
+        on_error {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.bulkLoadBegin(table, columns, options);
+    }
+
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing bulkLoadRows(hash<auto> rows) {
+        m_ds.bulkLoadRows(rows);
+    }
+
+    #! AbstractDatasource implementation for Datasource and DatasourcePool
+    nothing bulkLoadEnd(bool success) {
+        m_ds.bulkLoadEnd(success);
+    }
+
     #! exec with automatic approach of getting application info
     /**
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any exec(string sql) {
+    auto exec(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(NOTHING, False);
         return m_ds.vexec(sql, argv);
@@ -462,17 +548,18 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     #! execRaw with automatic approach of getting application info
     /**
         @param sql a SQL statement
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
-    This method tries to find application infautomatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any execRaw(string sql) {
+    auto execRaw(string sql) {
         bool doRollback = setAutomaticDBInfo();
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(NOTHING, False);
         return m_ds.execRaw(sql);
@@ -482,36 +569,78 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     /**
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any select(string sql) {
+    auto select(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselect(sql, argv);
+    }
+
+    #! selectTyped with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    auto selectTyped(string sql, ...) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectTyped(sql, argv);
+    }
+
+    #! selectColumnar with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval ColumnarResult a columnar result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    ColumnarResult selectColumnar(string sql, ...) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectColumnar(sql, argv);
     }
 
     #! selectRow with automatic approach of getting application info
     /**
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any selectRow(string sql) {
+    auto selectRow(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRow(sql, argv);
     }
@@ -520,36 +649,58 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     /**
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any selectRows(string sql) {
+    auto selectRows(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRows(sql, argv);
+    }
+
+    #! selectRowsTyped with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    auto selectRowsTyped(string sql, ...) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectRowsTyped(sql, argv);
     }
 
     #! vexec with automatic approach of getting application info
     /**
         @param sql a SQL statement
         @param vargs list of binding arguments as in the parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any vexec(string sql, softlist vargs) {
+    auto vexec(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(NOTHING, False);
         return m_ds.vexec(sql, vargs);
@@ -559,36 +710,78 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     /**
         @param sql a SQL statement
         @param vargs list of binding arguments as in the parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any vselect(string sql, softlist vargs) {
+    auto vselect(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselect(sql, vargs);
+    }
+
+    #! vselectTyped with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in the parent class method
+        @retval auto a result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    auto vselectTyped(string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectTyped(sql, vargs);
+    }
+
+    #! vselectColumnar with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in the parent class method
+        @retval ColumnarResult a columnar result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    ColumnarResult vselectColumnar(string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectColumnar(sql, vargs);
     }
 
     #! vselectRow with automatic approach of getting application info
     /**
         @param sql a SQL statement
         @param vargs list of binding arguments as in the parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any vselectRow(string sql, softlist vargs) {
+    auto vselectRow(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRow(sql, vargs);
     }
@@ -597,19 +790,40 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     /**
         @param sql a SQL statement
         @param vargs list of binding arguments as in the parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
-    any vselectRows(string sql, softlist vargs) {
+    auto vselectRows(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRows(sql, vargs);
+    }
+
+    #! vselectRowsTyped with automatic approach of getting application info
+    /**
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in the parent class method
+        @retval auto a result as in parent class method
+
+    This method tries to find application info automatically. The previously set
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
+     */
+    auto vselectRowsTyped(string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo();
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectRowsTyped(sql, vargs);
     }
 
     #! exec with user defined application info
@@ -617,17 +831,18 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any exec(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto exec(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
         bool doRollback = setAutomaticDBInfo(info);
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(info, False);
         return m_ds.vexec(sql, argv);
@@ -637,17 +852,18 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
     /**
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any execRaw(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto execRaw(OracleExtensions::OracleApplicationInfo info, string sql) {
         bool doRollback = setAutomaticDBInfo(info);
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(info, False);
         return m_ds.execRaw(sql);
@@ -658,19 +874,62 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any select(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto select(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselect(sql, argv);
+    }
+
+    #! selectTyped with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    auto selectTyped(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectTyped(sql, argv);
+    }
+
+    #! selectColumnar with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval ColumnarResult a columnar result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    ColumnarResult selectColumnar(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectColumnar(sql, argv);
     }
 
     #! selectRow with user defined application info
@@ -678,17 +937,18 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any selectRow(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto selectRow(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRow(sql, argv);
     }
@@ -698,100 +958,189 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
         @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any selectRows(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto selectRows(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         return m_ds.vselectRows(sql, argv);
+    }
+
+    #! selectRowsTyped with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param ... binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    auto selectRowsTyped(OracleExtensions::OracleApplicationInfo info, string sql, ...) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectRowsTyped(sql, argv);
     }
 
     #! vexec with user defined application info
     /**
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
-        @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any vexec(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto vexec(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo(info);
         on_error {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
         #setAutomaticDBInfo(info, False);
-        return m_ds.vexec(sql, elements argv ? argv[0] : NOTHING);
+        return m_ds.vexec(sql, vargs);
     }
 
     #! vselect with user defined application info
     /**
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
-        @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any vselect(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto vselect(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
-        return m_ds.vselect(sql, elements argv ? argv[0] : NOTHING);
+        return m_ds.vselect(sql, vargs);
+    }
+
+    #! vselectTyped with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    auto vselectTyped(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectTyped(sql, vargs);
+    }
+
+    #! vselectColumnar with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in parent class method
+        @retval ColumnarResult a columnar result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    ColumnarResult vselectColumnar(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectColumnar(sql, vargs);
     }
 
     #! vselectRow with user defined application info
     /**
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
-        @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any vselectRow(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto vselectRow(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
-        return m_ds.vselectRow(sql, elements argv ? argv[0] : NOTHING);
+        return m_ds.vselectRow(sql, vargs);
     }
 
     #! vselectRows with user defined application info
     /**
         @param info a OracleExtensions::OracleApplicationInfo instance
         @param sql a SQL statement
-        @param ... binding arguments as in parent class method
-        @retval any a result as in parent class method
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
 
     This method sets given application info. The previously set
     info (beginTransaction, setAppInfo) is overriden and the context related info
     is skipped.
      */
-    any vselectRows(OracleExtensions::OracleApplicationInfo info, string sql) {
+    auto vselectRows(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo(info);
         on_exit {
-            if (doRollback)
+            if (doRollback) {
                 rollback();
+            }
         }
-        return m_ds.vselectRows(sql, elements argv ? argv[0] : NOTHING);
+        return m_ds.vselectRows(sql, vargs);
+    }
+
+    #! vselectRowsTyped with user defined application info
+    /**
+        @param info a OracleExtensions::OracleApplicationInfo instance
+        @param sql a SQL statement
+        @param vargs list of binding arguments as in parent class method
+        @retval auto a result as in parent class method
+
+    This method sets given application info. The previously set
+    info (beginTransaction, setAppInfo) is overriden and the context related info
+    is skipped.
+     */
+    auto vselectRowsTyped(OracleExtensions::OracleApplicationInfo info, string sql, *softlist<auto> vargs) {
+        bool doRollback = setAutomaticDBInfo(info);
+        on_exit {
+            if (doRollback) {
+                rollback();
+            }
+        }
+        return m_ds.vselectRowsTyped(sql, vargs);
     }
 
     #! Fill the attributes. @param userAutoInfo see @ref instrumentation_info_auto
@@ -1243,9 +1592,8 @@ stmt.commit();
 
     <b>Example where the Auto Info goes from user code</b>
     @code{.py}
-Datasource dd(...);
-
-OracleSQLStatement stmt(dd, \getAutoInfo());
+# ds is an existing Datasource
+OracleSQLStatement stmt(ds, \getAutoInfo());
 stmt.prepare("select * from foo");
 while (stmt.next())
     process_row(stmt.fetchRow());

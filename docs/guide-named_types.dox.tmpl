@@ -44,7 +44,7 @@
 
     Sample named types defined in the DB:
 
-    @code{.py}
+    @code{.sql}
     CREATE OR REPLACE TYPE test_object
         AUTHID current_user AS OBJECT
     (
@@ -72,6 +72,9 @@
     printf("%N\n", res);
 
     # will print out
+    @endcode
+
+    @code{.txt}
     hash: (
         "ATTR_NUM" : 5,
         "ATTR_VARCHAR" : "foobar!"

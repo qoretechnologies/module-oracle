@@ -35,6 +35,73 @@
 
 #include "OracleRedact.h"
 
+#ifndef QORE_HAS_DBI_CONNECT_DENIED_MSG
+#error "qore-oracle-module requires Qore headers providing qore_dbi_msg_restricted() and qore_dbi_raise_connect_denied() (QORE_HAS_DBI_CONNECT_DENIED_MSG)"
+#endif
+
+//! returns true if the Oracle error code during logon is a server-side login refusal (qore#10174)
+static inline bool qore_oracle_is_server_connect_refusal(sb4 code) {
+    switch (code) {
+        case 18:    // ORA-00018: maximum number of sessions exceeded
+        case 19:    // ORA-00019: maximum number of session licenses exceeded
+        case 20:    // ORA-00020: maximum number of processes exceeded
+        case 1005:  // ORA-01005: null password given; logon denied
+        case 1017:  // ORA-01017: invalid username/password; logon denied
+        case 1033:  // ORA-01033: ORACLE initialization or shutdown in progress
+        case 1034:  // ORA-01034: ORACLE not available
+        case 1045:  // ORA-01045: user lacks CREATE SESSION privilege; logon denied
+        case 1089:  // ORA-01089: immediate shutdown in progress
+        case 1090:  // ORA-01090: shutdown in progress
+        case 2391:  // ORA-02391: exceeded simultaneous SESSIONS_PER_USER limit
+        case 28000: // ORA-28000: the account is locked
+        case 28001: // ORA-28001: the password has expired
+        case 28002: // ORA-28002: the password will expire
+        case 28009: // ORA-28009: connection as SYS should be as SYSDBA or SYSOPER
+        case 28040: // ORA-28040: no matching authentication protocol
+            return true;
+        default:
+            return false;
+    }
+}
+
+//! returns true if the Oracle error code indicates a lost or terminated connection/session (used when no ping
+//! confirmed the connection is still alive; excludes codes like ORA-00031 and ORA-03150 that occur on a good
+//! connection; qore#10174)
+static inline bool qore_oracle_is_connection_lost(sb4 code) {
+    switch (code) {
+        case 28:    // ORA-00028: your session has been killed
+        case 1012:  // ORA-01012: not logged on
+        case 1033:  // ORA-01033: ORACLE initialization or shutdown in progress
+        case 1034:  // ORA-01034: ORACLE not available
+        case 1041:  // ORA-01041: internal error. hostdef extension doesn't exist
+        case 1089:  // ORA-01089: immediate shutdown in progress
+        case 1090:  // ORA-01090: shutdown in progress
+        case 1092:  // ORA-01092: ORACLE instance terminated. Disconnection forced
+        case 2396:  // ORA-02396: exceeded maximum idle time, please connect again
+        case 2397:  // ORA-02397: exceeded PRIVATE_SGA limit
+        case 2399:  // ORA-02399: exceeded maximum connect time, you are being logged off
+        case 3113:  // ORA-03113: end-of-file on communication channel
+        case 3114:  // ORA-03114: not connected to ORACLE
+        case 3135:  // ORA-03135: connection lost contact
+        case 3136:  // ORA-03136: inbound connection timed out
+        case 12152: // ORA-12152: TNS: unable to send break message
+        case 12170: // ORA-12170: TNS: connect timeout occurred
+        case 12537: // ORA-12537: TNS: connection closed
+        case 12547: // ORA-12547: TNS: lost contact
+        case 12570: // ORA-12570: TNS: packet reader failure
+        case 12571: // ORA-12571: TNS: packet writer failure
+        case 12609: // ORA-12609: TNS: receive timeout occurred
+        case 24324: // ORA-24324: service handle not initialized
+        case 24327: // ORA-24327: need explicit attach before authenticating a user
+        case 25408: // ORA-25408: can not safely replay call
+        case 28860: // ORA-28860: Fatal SSL error
+        case 28864: // ORA-28864: SSL connection closed gracefully
+            return true;
+        default:
+            return false;
+    }
+}
+
 // the size of a buffer that holds the largest message of the Oracle client
 #ifdef OCI_ERROR_MAXMSG_SIZE2
 #define QORE_OCI_ERROR_MSG_SIZE OCI_ERROR_MAXMSG_SIZE2
@@ -121,6 +188,50 @@ public:
 
 //! the DBI option that sets the Oracle Net receive timeout of the connection in milliseconds
 #define ORACLE_OPT_RECV_TIMEOUT "recv-timeout"
+#define ORACLE_OPT_MAX_RESPONSE_SIZE "max_response_size"
+
+//! Parses and validates the max_response_size option (non-negative integer or strict base-10 integer string; qore#10299)
+static inline int qore_oracle_parse_max_response_size(const QoreValue& v, int64& limit, ExceptionSink* xsink) {
+    if (v.getType() == NT_INT) {
+        int64 val = v.getAsBigInt();
+        if (val < 0) {
+            xsink->raiseException("ORACLE-OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                static_cast<long long>(val));
+            return -1;
+        }
+        limit = val;
+        return 0;
+    }
+    if (v.getType() == NT_STRING) {
+        QoreStringDataHelper value(v);
+        QoreString str(value.c_str(), value.size(), value.getEncoding());
+        str.trim();
+        const char* s = str.c_str();
+        if (!s || !*s) {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got empty string)");
+            return -1;
+        }
+        if (*s == '-') {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be >= 0 (got '%s')", s);
+            return -1;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long val = strtoll(s, &end, 10);
+        if (errno == ERANGE || !end || end == s || *end != '\0' || val < 0) {
+            xsink->raiseException("ORACLE-OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got '%s')", s);
+            return -1;
+        }
+        limit = static_cast<int64>(val);
+        return 0;
+    }
+    xsink->raiseException("ORACLE-OPTION-ERROR",
+        "max_response_size must be a non-negative integer (got type '%s')", v.getTypeName());
+    return -1;
+}
 
 //! the largest receive timeout in milliseconds that the Oracle client accepts (a ub4 value)
 #define ORACLE_RECV_TIMEOUT_MAX 4294967295LL
@@ -287,6 +398,20 @@ public:
     //! true while logon() runs: an error then is the logon's own, never a connection lost by a call
     bool in_logon = false;
 
+    //! the generation of the type descriptions in the cache; it changes when they are retired
+    unsigned type_generation = 0;
+    //! the objects and collections held by values of statements that use the descriptions in the cache
+    size_t current_objects = 0;
+    //! the objects and collections held by values of statements that use retired descriptions
+    size_t retired_objects = 0;
+    //! the list items of the type descriptions of earlier sessions (see retireTypeDescriptions())
+    /** The items of the cache are kept, so that retiring needs no allocation.
+    */
+    OCI_Item* retired_types = nullptr;
+
+    //! closes and frees the retired type descriptions
+    DLLLOCAL void closeRetiredTypeDescriptions();
+
 private:
     //! the connection's values (user name, password, database) that are masked in messages; see redact()
     qore_oracle_redact::secret_list_t secrets;
@@ -397,6 +522,35 @@ public:
         return lost;
     }
 
+    //! returns true if \a session_svchp is the service context of the current session and it is not lost
+    /** a session resource (like a temporary LOB) can be freed only on the session that made it: every logon makes a
+        new service context and keeps the old ones until the connection is destroyed, so the address of a service
+        context names one session
+    */
+    DLLLOCAL bool isCurrentSession(const OCISvcCtx* session_svchp) const {
+        return !lost && session_svchp == svchp;
+    }
+
+    //! frees a temporary LOB of the current session without handling an error as a lost connection
+    /** It runs while the nodes of statements are cleared or reset, where the handling of a lost connection would
+        clear or reset them again.  ORA-12609 (the receive timeout) leaves the client and the server out of step on
+        the session: see detachOutOfStepSession().
+    */
+    DLLLOCAL void freeTemporaryLob(OCILobLocator* loc);
+
+    //! closes the network connection of a session whose client and server are out of step (ORA-12609)
+    /** No statement is touched and the server is not called: the detach makes no round trip.  The session counts as
+        lost, so that its temporary LOBs are not freed, and every later call that goes to the server fails with
+        ORA-03114, which is handled as a lost connection.
+    */
+    DLLLOCAL void detachOutOfStepSession() {
+        setLost(true);
+        if (server_attached) {
+            OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
+            server_attached = false;
+        }
+    }
+
     //! A lost connection is neither closed nor made again by the call that finds it lost
     /** Set by an owner that keeps handles of the session (see AQQueuePriv): they must be freed before the connection
         is closed.  The owner checks isLost() before it uses the connection again.
@@ -423,13 +577,17 @@ public:
     //! true while the server handle is attached (between OCIServerAttach() and OCIServerDetach())
     bool server_attached = false;
 
-    DLLLOCAL int doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink);
+    DLLLOCAL int doException(const char *query_name, text errbuf[], sb4 errcode, ExceptionSink *xsink,
+            bool conn_alive = false);
 
     DLLLOCAL int descriptorAlloc(void **descpp, unsigned type, const char *who, ExceptionSink* xsink);
 
     DLLLOCAL int handleAlloc(void **descpp, unsigned type, const char *who, ExceptionSink* xsink);
 
     DLLLOCAL int logon(ExceptionSink* xsink);
+
+    //! raises an exception and returns -1 if the Oracle client would make this connection again by itself
+    DLLLOCAL int checkNoFailover(ExceptionSink* xsink);
 
 #ifdef QDBI_METHOD_BULK_LOAD_BEGIN
     /** Starts a driver-native OCI direct path load operation.
@@ -505,7 +663,7 @@ public:
         }
 
         if (ocilib_cn) {
-            clearCache();
+            retireTypeDescriptions();
         }
         OCISessionEnd(svchp, errhp, usrhp, OCI_DEFAULT);
         OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
@@ -518,13 +676,47 @@ public:
     DLLLOCAL void abandonSession() {
         assert(svchp);
         if (ocilib_cn)
-            clearCache();
-        OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
-        server_attached = false;
+            retireTypeDescriptions();
+        // the server can have been detached already (detachOutOfStepSession())
+        if (server_attached) {
+            OCIServerDetach(srvhp, errhp, OCI_DEFAULT);
+            server_attached = false;
+        }
     }
 
-    // clear cached objects
-    DLLLOCAL void clearCache();
+    //! retires the type descriptions of the session, which a new session describes again
+    /** An object or a collection of the session that is held when the session ends (ex: by the statement of the
+        call that ended it) uses its type description until it is freed: the descriptions are closed when no object
+        of an earlier session is left and no call is in progress, and at the latest in the destructor.
+    */
+    DLLLOCAL void retireTypeDescriptions();
+
+    //! counts an object or a collection that is held by a value of a statement; returns its session generation
+    DLLLOCAL unsigned objectCreated() {
+        ++current_objects;
+        return type_generation;
+    }
+
+    //! counts an object or a collection of the given session generation that was freed
+    DLLLOCAL void objectFreed(unsigned generation) {
+        if (generation == type_generation) {
+            assert(current_objects);
+            --current_objects;
+            return;
+        }
+        assert(retired_objects);
+        if (!--retired_objects && !call_depth) {
+            closeRetiredTypeDescriptions();
+        }
+    }
+
+    //! closes the retired type descriptions when no object of an earlier session is left (no call is in progress)
+    DLLLOCAL void callEnded() {
+        assert(!call_depth);
+        if (!retired_objects && retired_types) {
+            closeRetiredTypeDescriptions();
+        }
+    }
 
     DLLLOCAL int commit(ExceptionSink* xsink);
     DLLLOCAL int rollback(ExceptionSink* xsink);
@@ -565,6 +757,353 @@ public:
             return nullptr;
 
         return DateTimeNode::makeRelative(0, 0, day, hour, minute, second, nanosecond / 1000);
+    }
+
+    //! Classifies a relative DateTime as INTERVAL YEAR TO MONTH (is_ym=true) or INTERVAL DAY TO SECOND (is_ym=false)
+    DLLLOCAL static int classifyInterval(const DateTime& d, bool& is_ym, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        bool has_ym = (info.year != 0 || info.month != 0);
+        bool has_ds = (info.day != 0 || info.hour != 0 || info.minute != 0 || info.second != 0 || info.us != 0);
+        if (has_ym && has_ds) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "cannot bind relative date with both year-month (%dy %dm) and day-second (%dd %dh %dm %ds %dus) "
+                "components to Oracle; Oracle supports INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND separately",
+                info.year, info.month, info.day, info.hour, info.minute, info.second, info.us);
+            return -1;
+        }
+        is_ym = has_ym;
+        return 0;
+    }
+
+    DLLLOCAL int intervalYearMonthConstruct(OCIInterval* oi, const DateTime& d, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        int64 total_m = (int64)info.year * 12LL + info.month;
+        int64 year = total_m / 12;
+        int64 month = total_m % 12;
+        if (year < INT32_MIN || year > INT32_MAX) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "relative date year component " QLLD " is out of range for Oracle INTERVAL YEAR TO MONTH", year);
+            return -1;
+        }
+        return checkerr(OCIIntervalSetYearMonth(*env, errhp, (sb4)year, (sb4)month, oi),
+            "QoreOracleConnection::intervalYearMonthConstruct()", xsink);
+    }
+
+    DLLLOCAL int intervalDaySecondConstruct(OCIInterval* oi, const DateTime& d, ExceptionSink* xsink) {
+        qore_tm info;
+        d.getInfo(info);
+        if (info.year != 0 || info.month != 0) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "cannot bind relative date with year (%d) or month (%d) components as INTERVAL DAY TO SECOND",
+                info.year, info.month);
+            return -1;
+        }
+        int64 total_s = (int64)info.day * 86400LL + (int64)info.hour * 3600LL + (int64)info.minute * 60LL
+            + info.second;
+        int64 us = info.us;
+        total_s += us / 1000000LL;
+        us %= 1000000LL;
+        if (total_s > 0 && us < 0) {
+            --total_s;
+            us += 1000000LL;
+        } else if (total_s < 0 && us > 0) {
+            ++total_s;
+            us -= 1000000LL;
+        }
+        int64 sec = total_s % 60;
+        int64 total_m = total_s / 60;
+        int64 min = total_m % 60;
+        int64 total_h = total_m / 60;
+        int64 hour = total_h % 24;
+        int64 day = total_h / 24;
+        if (day < INT32_MIN || day > INT32_MAX) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "relative date day component " QLLD " is out of range for Oracle INTERVAL DAY TO SECOND", day);
+            return -1;
+        }
+        return checkerr(OCIIntervalSetDaySecond(*env, errhp, (sb4)day, (sb4)hour, (sb4)min, (sb4)sec,
+            (sb4)(us * 1000LL), oi), "QoreOracleConnection::intervalDaySecondConstruct()", xsink);
+    }
+
+    //! Decodes an Oracle binary OCINumber (SQLT_VNU) to a canonical C-locale decimal string independent of NLS_NUMERIC_CHARACTERS
+    DLLLOCAL static void ociNumberToString(const OCINumber* num, QoreString& out) {
+        assert(num);
+        const ub1* p = num->OCINumberPart;
+        int len = (int)p[0];
+        if (len <= 0 || (len == 1 && p[1] == 0x80)) {
+            out.concat('0');
+            return;
+        }
+        if (len == 2 && p[1] == 0xff && p[2] == 0x65) {
+            out.concat("inf");
+            return;
+        }
+        if (len == 1 && p[1] == 0x00) {
+            out.concat("-inf");
+            return;
+        }
+        if (len > OCI_NUMBER_SIZE - 1) {
+            len = OCI_NUMBER_SIZE - 1;
+        }
+
+        bool neg = (p[1] & 0x80) == 0;
+        int exp100 = neg ? (((int)((~p[1]) & 0x7f)) - 65) : (((int)(p[1] & 0x7f)) - 65);
+        int end = len;
+        if (neg && end >= 2 && p[end] == 102) {
+            --end;
+        }
+        int m = end - 1;
+        if (m <= 0) {
+            out.concat('0');
+            return;
+        }
+
+        char buf[44];
+        int pos = 0;
+        int dec_exp = 0;
+        for (int k = 0; k < m && k < 20; ++k) {
+            int dk = neg ? (101 - (int)p[2 + k]) : ((int)p[2 + k] - 1);
+            if (dk < 0) {
+                dk = 0;
+            } else if (dk > 99) {
+                dk = 99;
+            }
+            if (k == 0) {
+                if (dk >= 10) {
+                    buf[pos++] = (char)('0' + (dk / 10));
+                    buf[pos++] = (char)('0' + (dk % 10));
+                    dec_exp = exp100 * 2 + 1;
+                } else {
+                    buf[pos++] = (char)('0' + dk);
+                    dec_exp = exp100 * 2;
+                }
+            } else {
+                buf[pos++] = (char)('0' + (dk / 10));
+                buf[pos++] = (char)('0' + (dk % 10));
+            }
+        }
+        while (pos > 1 && buf[pos - 1] == '0') {
+            --pos;
+        }
+        if (pos == 1 && buf[0] == '0') {
+            out.concat('0');
+            return;
+        }
+
+        if (neg) {
+            out.concat('-');
+        }
+        if (dec_exp >= -6 && dec_exp < 40) {
+            if (dec_exp >= 0) {
+                int int_digits = dec_exp + 1;
+                if (pos <= int_digits) {
+                    out.concat(buf, pos);
+                    for (int i = pos; i < int_digits; ++i) {
+                        out.concat('0');
+                    }
+                } else {
+                    out.concat(buf, int_digits);
+                    out.concat('.');
+                    out.concat(buf + int_digits, pos - int_digits);
+                }
+            } else {
+                out.concat("0.");
+                for (int i = 0; i < -dec_exp - 1; ++i) {
+                    out.concat('0');
+                }
+                out.concat(buf, pos);
+            }
+        } else {
+            out.concat(buf[0]);
+            if (pos > 1) {
+                out.concat('.');
+                out.concat(buf + 1, pos - 1);
+            }
+            out.sprintf("e%+d", dec_exp);
+        }
+    }
+
+    //! Encodes a canonical C-locale decimal/scientific string into an Oracle binary OCINumber (SQLT_VNU)
+    DLLLOCAL static int stringToOciNumber(const char* str, OCINumber& out, ExceptionSink* xsink) {
+        memset(&out, 0, sizeof(out));
+        if (!str) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR", "cannot bind empty numeric string as Oracle NUMBER");
+            return -1;
+        }
+        const char* p = str;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        bool neg = false;
+        if (*p == '-') {
+            neg = true;
+            ++p;
+        } else if (*p == '+') {
+            ++p;
+        }
+
+        std::string digits;
+        bool seen_digit = false;
+        bool seen_dot = false;
+        int dec_exp = 0;
+        bool seen_nonzero = false;
+
+        while (*p) {
+            if (*p >= '0' && *p <= '9') {
+                seen_digit = true;
+                if (*p != '0' || seen_nonzero) {
+                    if (!seen_nonzero) {
+                        seen_nonzero = true;
+                        if (!seen_dot) {
+                            dec_exp = 0;
+                        }
+                    } else if (!seen_dot) {
+                        ++dec_exp;
+                    }
+                    digits.push_back(*p);
+                } else if (seen_dot) {
+                    --dec_exp;
+                }
+                ++p;
+            } else if (*p == '.' && !seen_dot) {
+                seen_dot = true;
+                if (!seen_nonzero) {
+                    dec_exp = -1;
+                }
+                ++p;
+            } else {
+                break;
+            }
+        }
+
+        if (!seen_digit) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "invalid numeric value '%s' for Oracle NUMBER bind", str);
+            return -1;
+        }
+
+        if (*p == 'e' || *p == 'E') {
+            ++p;
+            bool exp_neg = false;
+            if (*p == '-') {
+                exp_neg = true;
+                ++p;
+            } else if (*p == '+') {
+                ++p;
+            }
+            if (!(*p >= '0' && *p <= '9')) {
+                xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                    "invalid exponent in numeric value '%s' for Oracle NUMBER bind", str);
+                return -1;
+            }
+            int64 exp_val = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (exp_val < 1000000) {
+                    exp_val = exp_val * 10 + (*p - '0');
+                }
+                ++p;
+            }
+            dec_exp += (int)(exp_neg ? -exp_val : exp_val);
+        }
+
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        if (*p) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "trailing characters in numeric value '%s' for Oracle NUMBER bind", str);
+            return -1;
+        }
+
+        // Strip trailing zeros
+        while (!digits.empty() && digits.back() == '0') {
+            digits.pop_back();
+        }
+        if (digits.empty()) {
+            out.OCINumberPart[0] = 1;
+            out.OCINumberPart[1] = 0x80;
+            return 0;
+        }
+
+        // Align to base-100
+        int exp100 = (dec_exp >= 0) ? (dec_exp / 2) : ((dec_exp - 1) / 2);
+        if (dec_exp == exp100 * 2) {
+            digits.insert(digits.begin(), '0');
+        }
+
+        // Round half away from zero if more than 40 base-100-aligned decimal digits (20 bytes)
+        if (digits.size() > 40) {
+            bool round_up = (digits[40] >= '5');
+            digits.resize(40);
+            if (round_up) {
+                int carry = 1;
+                for (int i = 39; i >= 0 && carry; --i) {
+                    int v = (digits[i] - '0') + carry;
+                    if (v >= 10) {
+                        digits[i] = '0';
+                        carry = 1;
+                    } else {
+                        digits[i] = (char)('0' + v);
+                        carry = 0;
+                    }
+                }
+                if (carry) {
+                    digits.insert(0, "01");
+                    digits.resize(40);
+                    ++exp100;
+                }
+            }
+        }
+
+        if (exp100 < -65) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "numeric value '%s' underflows Oracle NUMBER range", str);
+            return -1;
+        }
+        if (exp100 > 62) {
+            xsink->raiseException("DBI:ORACLE:BIND-ERROR",
+                "numeric value '%s' is out of Oracle NUMBER range", str);
+            return -1;
+        }
+
+        if (digits.size() & 1) {
+            digits.push_back('0');
+        }
+        int m = (int)(digits.size() / 2);
+        int d[20];
+        for (int k = 0; k < m; ++k) {
+            d[k] = (digits[k * 2] - '0') * 10 + (digits[k * 2 + 1] - '0');
+        }
+        while (m > 1 && d[m - 1] == 0) {
+            --m;
+        }
+        if (m == 1 && d[0] == 0) {
+            out.OCINumberPart[0] = 1;
+            out.OCINumberPart[1] = 0x80;
+            return 0;
+        }
+
+        if (!neg) {
+            out.OCINumberPart[0] = (ub1)(1 + m);
+            out.OCINumberPart[1] = (ub1)(0x80 | (exp100 + 65));
+            for (int k = 0; k < m; ++k) {
+                out.OCINumberPart[2 + k] = (ub1)(d[k] + 1);
+            }
+        } else {
+            out.OCINumberPart[1] = (ub1)(~(0x80 | (exp100 + 65)) & 0xff);
+            for (int k = 0; k < m; ++k) {
+                out.OCINumberPart[2 + k] = (ub1)(101 - d[k]);
+            }
+            if (m < 20) {
+                out.OCINumberPart[2 + m] = 102;
+                out.OCINumberPart[0] = (ub1)(2 + m);
+            } else {
+                out.OCINumberPart[0] = (ub1)(1 + m);
+            }
+        }
+        return 0;
     }
 
     DLLLOCAL BinaryNode *getBinary(OCIRaw *rawp) {
@@ -620,8 +1159,17 @@ public:
         return new QoreStringNode(version_buf);
     }
 
-    DLLLOCAL BinaryNode *readBlob(OCILobLocator *lobp, ExceptionSink* xsink);
-    DLLLOCAL QoreStringNode *readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink* xsink);
+    //! returns true if the locator has no LOB: the value of EMPTY_BLOB() or EMPTY_CLOB() in a query, which cannot be
+    //! read
+    /** @param lobp the locator
+        @param csfrm set to the character set form of the LOB
+    */
+    DLLLOCAL bool isEmptyLob(OCILobLocator* lobp, ub1& csfrm);
+
+    DLLLOCAL BinaryNode *readBlob(OCILobLocator *lobp, ExceptionSink* xsink,
+            uint64_t* remaining_bytes = nullptr, int64 max_limit = 0);
+    DLLLOCAL QoreStringNode *readClob(OCILobLocator *lobp, const QoreEncoding *enc, ExceptionSink* xsink,
+            uint64_t* remaining_bytes = nullptr, int64 max_limit = 0);
 
     DLLLOCAL int writeLob(OCILobLocator* lobp, void* bufp, oraub8 buflen, bool clob, const char* desc, ExceptionSink* xsink);
 
@@ -640,6 +1188,9 @@ public:
         }
         if (!strcasecmp(opt, ORACLE_OPT_RECV_TIMEOUT)) {
             return setRecvTimeout(val, xsink);
+        }
+        if (!strcasecmp(opt, ORACLE_OPT_MAX_RESPONSE_SIZE)) {
+            return qore_oracle_parse_max_response_size(val, max_response_size, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_TIMEZONE)) {
             assert(val.getType() == NT_STRING);
@@ -667,6 +1218,9 @@ public:
         if (!strcasecmp(opt, ORACLE_OPT_RECV_TIMEOUT))
             return (int64)recv_timeout_ms;
 
+        if (!strcasecmp(opt, ORACLE_OPT_MAX_RESPONSE_SIZE))
+            return max_response_size;
+
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         return new QoreStringNode(tz_get_region_name(server_tz));
     }
@@ -684,6 +1238,10 @@ public:
     */
     DLLLOCAL int applyRecvTimeout(ub4 ms, ExceptionSink* xsink);
 
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return max_response_size;
+    }
+
     DLLLOCAL const AbstractQoreZoneInfo* getTZ() const {
         return server_tz;
     }
@@ -693,17 +1251,27 @@ public:
     }
 
     DLLLOCAL QoreValue getNumberOptimal(const char* str) const {
-        // see if the value can fit in an int
-        size_t len = strlen(str);
-        bool sign = str[0] == '-';
-        if (sign)
-            --len;
-        if (!strchr(str, '.')
+        // see if the value is a plain base-10 integer that fits in int64
+        const char* p = str;
+        bool sign = (*p == '-');
+        if (sign) {
+            ++p;
+        }
+        size_t len = 0;
+        bool all_digits = (*p != '\0');
+        for (; p[len] != '\0'; ++len) {
+            if (p[len] < '0' || p[len] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits
             && (len < 19
                 || (len == 19 &&
                     ((!sign && strcmp(str, "9223372036854775807") <= 0)
-                    ||(sign && strcmp(str, "-9223372036854775808") <= 0)))))
+                    || (sign && strcmp(str, "-9223372036854775808") <= 0))))) {
             return strtoll(str, 0, 10);
+        }
 
         return new QoreNumberNode(str);
     }
@@ -776,6 +1344,9 @@ protected:
     //! true if the object that made the connection closes it after a loss (see setOwnerReconnects())
     bool owner_reconnects = false;
 
+    //! sets \a lost, also in the ocilib connection
+    DLLLOCAL void setLost(bool l);
+
     //! frees the state of all registered statements; reset() deregisters each statement
     DLLLOCAL void resetStatements(ExceptionSink* xsink);
 
@@ -789,20 +1360,43 @@ protected:
     std::string session_attr[ORA_SA_COUNT];
     //! true if session_attr reflects the values set on the session; false after every logon
     bool session_info_known = false;
+    //! maximum result size in bytes for a single query (0 = no limit; qore#10299)
+    int64 max_response_size = 0;
+
+    struct LobReadCtx {
+        void* out;
+        uint64_t* remaining;
+        bool exceeded;
+    };
 
     //! Sets one session attribute on the session handle, converting it to the connection's encoding
     DLLLOCAL int setSessionAttr(unsigned attr, const std::string& value, ExceptionSink* xsink);
 
     DLLLOCAL static sb4 readClobCallback(void *sp, CONST dvoid *bufp, ub4 len, ub1 piece) {
         //printd(5, "QoreOracleConnection::readClobCallback(%p, %p, %d, %d)\n", sp, bufp, len, piece);
-        // note: safe; sp is the string node that the caller of OCILobRead() made
-        (reinterpret_cast<QoreStringNode *>(sp))->concat((char*)bufp, len);
+        LobReadCtx* ctx = reinterpret_cast<LobReadCtx*>(sp);
+        if (ctx->remaining) {
+            if (static_cast<uint64_t>(len) > *ctx->remaining) {
+                ctx->exceeded = true;
+                return OCI_ERROR;
+            }
+            *ctx->remaining -= static_cast<uint64_t>(len);
+        }
+        reinterpret_cast<QoreStringNode*>(ctx->out)->concat((char*)bufp, len);
         return OCI_CONTINUE;
     }
 
     DLLLOCAL static sb4 readBlobCallback(void *bp, CONST dvoid *bufp, ub4 len, ub1 piece) {
         //printd(5, "QoreOracleConnection::readBlobCallback(%p, %p, %d, %d)\n", bp, bufp, len, piece);
-        ((BinaryNode*)bp)->append((char*)bufp, len);
+        LobReadCtx* ctx = reinterpret_cast<LobReadCtx*>(bp);
+        if (ctx->remaining) {
+            if (static_cast<uint64_t>(len) > *ctx->remaining) {
+                ctx->exceeded = true;
+                return OCI_ERROR;
+            }
+            *ctx->remaining -= static_cast<uint64_t>(len);
+        }
+        reinterpret_cast<BinaryNode*>(ctx->out)->append((char*)bufp, len);
         return OCI_CONTINUE;
     }
 };
@@ -820,10 +1414,13 @@ public:
 
     DLLLOCAL ~QoreOracleCallGuard() {
         assert(conn->call_depth > 0);
-        if (!--conn->call_depth && conn->abort_pending) {
-            conn->abort_pending = false;
-            // deletes the connection
-            ds->connectionAborted(xsink);
+        if (!--conn->call_depth) {
+            conn->callEnded();
+            if (conn->abort_pending) {
+                conn->abort_pending = false;
+                // deletes the connection
+                ds->connectionAborted(xsink);
+            }
         }
     }
 

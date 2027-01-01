@@ -42,6 +42,10 @@
     socket that another thread opened at the same time is checked as well, which can only refuse a connection, never
     allow one.  On other platforms a restricted connection is refused before it is attached.
 
+    A policy can allow a server by its host name, so an address that was checked before the connection is checked with
+    the host of the connection that gave it (with each of them, if there are several: one that the policy allows is
+    enough).  An address that no host of the connection gave, such as that of a redirect, is checked by itself.
+
     The residual risk: before the check, the client has opened a TCP connection to each redirect target (a chain of
     redirects reaches each host of the chain) and sent it the connect request (the connect descriptor), but no
     credentials; a redirect to a TCPS address makes the TLS handshake there before the check, with the client's
@@ -58,6 +62,9 @@
 
 #if defined(QORE_HAS_DBI_CHECK_CONNECT_PATH) && defined(_QORE_HAS_DATASOURCE_CONNECT_CHOOSERS)
 #define QORE_ORACLE_PEER_CHECK 1
+
+#include "OracleCheckedHosts.h"
+#include "OracleConnectTargets.h"
 
 #include <dirent.h>
 #include <sys/socket.h>
@@ -81,14 +88,20 @@ public:
             return 0;
         }
 #ifdef __linux__
+        setHosts(ds);
         sockets(before);
         return 0;
 #else
-        xsink->raiseException("NETWORK-ACCESS-DENIED", "the Oracle connection cannot be checked against the sandbox "
+        qore_oracle_targets::raise_denied(xsink, "the Oracle connection cannot be checked against the sandbox "
             "on this platform: the address that the client connects to (which a listener can redirect) cannot be "
             "determined");
         return -1;
 #endif
+    }
+
+    //! returns true if the connection is restricted by a sandbox; only valid after start()
+    DLLLOCAL bool isActive() const {
+        return active;
     }
 
     //! called after the attach and before the login: returns 0 if every peer is allowed, -1 if an exception was
@@ -126,28 +139,43 @@ public:
                 continue;
             }
             ++checked;
+            const std::vector<std::string> names = hosts.get(reinterpret_cast<struct sockaddr*>(&addr));
             // the policy of every sandbox that governed code that chose the connection must allow the address: every
             // entry with a policy manager, as the Qore library checks the destinations before the connection (an entry
             // that allows uncontrolled APIs can still restrict the network); an entry without one restricts nothing
             for (size_t i = 0, e = choosers.size(); i < e; ++i) {
-                QoreSandboxManager* mgr = choosers.getPolicyManagerRef(i);
+                ReferenceHolder<QoreSandboxManager> mgr(choosers.getPolicyManagerRef(i), xsink);
                 if (!mgr) {
                     continue;
                 }
-                bool ok = mgr->checkNetworkAccess(reinterpret_cast<struct sockaddr*>(&addr), len, QSEC_NET_TCP,
-                    xsink);
-                mgr->deref(xsink);
-                if (!ok) {
-                    if (*xsink) {
-                        xsink->appendLastDescription(" (the Oracle client was connected there, possibly by a "
+                ExceptionSink check_xsink;
+#ifdef DEBUG
+                // see dbg_set_changed_targets()
+                if (qore_oracle_targets::dbg_changed_targets == 3) {
+                    qore_cancel_thread(q_gettid(), "check of the connected address");
+                }
+#endif
+                bool allowed = isAllowed(**mgr, names, reinterpret_cast<struct sockaddr*>(&addr), len, &check_xsink);
+                if (!allowed || check_xsink) {
+                    if (check_xsink
+                            && QoreStringDataHelper(check_xsink.getExceptionErr()) != "NETWORK-ACCESS-DENIED") {
+                        // not a refusal: the end of the check (a cancellation, for example) is reported as it is
+                        xsink->assimilate(check_xsink);
+                    } else if (!check_xsink || qore_dbi_msg_restricted()) {
+                        check_xsink.clear();
+                        xsink->raiseException("NETWORK-ACCESS-DENIED",
+                            "the oracle connection is denied by the sandbox");
+                    } else {
+                        check_xsink.appendLastDescription(" (the Oracle client was connected there, possibly by a "
                             "redirect of the listener; the connection is refused before the login)");
+                        xsink->assimilate(check_xsink);
                     }
                     return -1;
                 }
             }
         }
         if (!checked) {
-            xsink->raiseException("NETWORK-ACCESS-DENIED", "the address that the Oracle client connected to cannot be "
+            qore_oracle_targets::raise_denied(xsink, "the address that the Oracle client connected to cannot be "
                 "determined, so the connection cannot be checked against the sandbox");
             return -1;
         }
@@ -164,6 +192,57 @@ private:
     std::set<std::pair<unsigned long, int>> before;
 
 #ifdef __linux__
+    //! the hosts of the connection with the addresses that were checked before the attach
+    OracleCheckedHosts hosts;
+
+    //! keeps the hosts and addresses that the Qore library checked for this connection
+    DLLLOCAL void setHosts(const Datasource& ds) {
+        hosts.clear();
+        const QoreListNode* targets = ds.getCheckedConnectTargets();
+        if (!targets) {
+            return;
+        }
+        ConstListIterator i(targets);
+        while (i.next()) {
+            const QoreHashNode* t = i.getValue().getType() == NT_HASH
+                ? i.getValue().get<const QoreHashNode>() : nullptr;
+            QoreStringDataHelper host(t ? t->getKeyValue("host") : QoreValue());
+            QoreValue addresses = t ? t->getKeyValue("addresses") : QoreValue();
+            if (!host || addresses.getType() != NT_LIST) {
+                continue;
+            }
+            ConstListIterator ai(addresses.get<const QoreListNode>());
+            while (ai.next()) {
+                QoreStringDataHelper address(ai.getValue());
+                if (address) {
+                    // an address that cannot be read has no host: it is checked by itself
+                    hosts.add(host.c_str(), address.c_str());
+                }
+            }
+        }
+    }
+
+    //! returns true if the policy allows the address with one of the given hosts, or by itself if there is none
+    DLLLOCAL static bool isAllowed(QoreSandboxManager& mgr, const std::vector<std::string>& names,
+            const struct sockaddr* addr, socklen_t len, ExceptionSink* xsink) {
+        if (names.empty()) {
+            return mgr.checkNetworkAccess(addr, len, QSEC_NET_TCP, xsink);
+        }
+        for (size_t i = 0, e = names.size(); i < e; ++i) {
+            ExceptionSink name_xsink;
+            if (mgr.checkNetworkAccess(names[i].c_str(), addr, len, QSEC_NET_TCP, &name_xsink) && !name_xsink) {
+                return true;
+            }
+            // the next host is tried only after a denial: any other error (a cancellation, for example) ends the check
+            if (i + 1 == e || QoreStringDataHelper(name_xsink.getExceptionErr()) != "NETWORK-ACCESS-DENIED") {
+                xsink->assimilate(name_xsink);
+                return false;
+            }
+            name_xsink.clear();
+        }
+        return false;
+    }
+
     //! the sockets of the process: (inode, descriptor)
     DLLLOCAL static void sockets(std::set<std::pair<unsigned long, int>>& rv) {
         DIR* d = opendir("/proc/self/fd");

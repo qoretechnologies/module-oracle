@@ -1,0 +1,238 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+#
+# a statement whose bind failed is not executed until it is bound again
+#
+# needs QORE_DB_CONNSTR_ORACLE
+
+%requires QUnit
+%requires oracle
+%exec-class OracleFailedBindTest
+
+class OracleFailedBindTest inherits QUnit::Test {
+    private {
+        const LastBindFailed = "last bind of the statement failed";
+        const Sql = "select dbms_lob.getlength(%v) len, %v v from dual";
+    }
+
+    constructor() : QUnit::Test("Oracle failed bind", "1.0", \ARGV) {
+        addTestCase("a failed bind() after a temporary LOB is not executed", \bindTest());
+        addTestCase("a failed exec() with arguments is not executed again without them", \execArgsTest());
+        addTestCase("a failed bindPlaceholders() is not executed", \placeholderTest());
+        addTestCase("a failed bindValues() is not executed", \bindValuesTest());
+        addTestCase("a failed bindPlaceholders() is not executed after bindValues()", \placeholdersThenValuesTest());
+        addTestCase("a failed bindValues() is not executed after bindPlaceholders()", \valuesThenPlaceholdersTest());
+        addTestCase("a bind() that fails before the values are set is not executed after bindPlaceholders()",
+            \bindBeforeValuesTest());
+        addTestCase("values bound again by bindPlaceholders()", \rebindTest());
+        addTestCase("an in/out placeholder bound again has only its new value", \inOutRebindTest());
+        set_return_value(main());
+    }
+
+    #! asserts that the statement is not executed after a failed bind
+    /** The driver refuses it with BIND-ERROR; a Qore library that keeps the state of the bind itself refuses it before
+        the driver is called, with SQLSTATEMENT-BIND-ERROR: exactly one of these two
+    */
+    private assertRefused(code c) {
+        *hash<ExceptionInfo> ex;
+        try {
+            c();
+        } catch (hash<ExceptionInfo> ex1) {
+            ex = ex1;
+        }
+        assertTrue(exists ex, "execution refused");
+        if (ex.err == "SQLSTATEMENT-BIND-ERROR") {
+            assertRegex("bound again", ex.desc);
+        } else {
+            assertEq("BIND-ERROR", ex.err);
+            assertRegex(LastBindFailed, ex.desc);
+        }
+    }
+
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_ORACLE;
+        if (!target) {
+            testSkip("Oracle test database required");
+        }
+        return new Datasource(target);
+    }
+
+    # a string over 4000 bytes is bound as a temporary CLOB
+    private static string large(int len) {
+        return strmul("x", len);
+    }
+
+    private bindTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(Sql);
+        stmt.bind(large(5000), 1);
+        assertTrue(stmt.next());
+        assertEq({"len": 5000, "v": 1}, stmt.fetchRow(), "bound");
+        # the first value replaces the temporary CLOB; the second one cannot be bound
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.bind(), (large(6000), new Mutex()));
+        assertRefused(\stmt.exec());
+        assertRefused(\stmt.next());
+        stmt.bind(large(7000), 2);
+        assertTrue(stmt.next());
+        assertEq({"len": 7000, "v": 2}, stmt.fetchRow(), "bound again");
+    }
+
+    private execArgsTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin if dbms_lob.getlength(%v) > %v then null; end if; end;");
+        stmt.exec(large(5000), 1);
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.exec(), (large(6000), new Mutex()));
+        assertRefused(\stmt.exec());
+        stmt.exec(large(5000), 2);
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+    }
+
+    private placeholderTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v); end;");
+        stmt.bindPlaceholders(Type::Int);
+        stmt.bindValues(large(5000));
+        stmt.exec();
+        assertEq(5000, stmt.getOutput().r, "bound");
+        assertThrows("BIND-ERROR", \stmt.bindPlaceholders(), {"type": 1});
+        assertRefused(\stmt.exec());
+        stmt.bindPlaceholders(Type::Int);
+        stmt.exec();
+        assertEq(5000, stmt.getOutput().r, "bound again");
+    }
+
+    private bindValuesTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v) + %v; end;");
+        stmt.bindPlaceholders(Type::Int);
+        stmt.bindValues(large(5000), 1);
+        stmt.exec();
+        assertEq(5001, stmt.getOutput().r, "bound");
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.bindValues(), (large(6000), new Mutex()));
+        assertRefused(\stmt.exec());
+        stmt.bindValues(large(6000), 2);
+        stmt.exec();
+        assertEq(6002, stmt.getOutput().r, "bound again");
+    }
+
+    private placeholdersThenValuesTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v) + %v; end;");
+        stmt.bindPlaceholders(Type::Int);
+        stmt.bindValues(large(5000), 1);
+        stmt.exec();
+        assertEq(5001, stmt.getOutput().r, "bound");
+        assertThrows("BIND-ERROR", \stmt.bindPlaceholders(), {"type": 1});
+        # the placeholder has no type: the values are set, but the statement cannot be bound
+        assertThrows("BIND-ERROR", "placeholder 'r' has no type", \stmt.bindValues(), (large(6000), 2));
+        assertRefused(\stmt.exec());
+        # the placeholders and the values are bound again: the driver executes the statement after the bind of the
+        # placeholders, a Qore library that keeps the state of each bind after both
+        stmt.bindPlaceholders(Type::Int);
+        stmt.bindValues(large(6000), 2);
+        stmt.exec();
+        assertEq(6002, stmt.getOutput().r, "placeholders bound again");
+        stmt.bindValues(large(7000), 3);
+        stmt.exec();
+        assertEq(7003, stmt.getOutput().r, "values bound again");
+    }
+
+    private valuesThenPlaceholdersTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v) + %v; end;");
+        stmt.bindPlaceholders(Type::Int);
+        stmt.bindValues(large(5000), 1);
+        stmt.exec();
+        assertEq(5001, stmt.getOutput().r, "bound");
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.bindValues(), (large(6000), new Mutex()));
+        # the value that cannot be bound is still there
+        assertThrows("ORACLE-BIND-VALUE-ERROR", \stmt.bindPlaceholders(), Type::Int);
+        assertRefused(\stmt.exec());
+        # the values and the placeholders are bound again (see placeholdersThenValuesTest())
+        stmt.bindValues(large(6000), 2);
+        stmt.bindPlaceholders(Type::Int);
+        stmt.exec();
+        assertEq(6002, stmt.getOutput().r, "values bound again");
+        stmt.bindPlaceholders(Type::Int);
+        stmt.exec();
+        assertEq(6002, stmt.getOutput().r, "placeholders bound again");
+    }
+
+    private bindBeforeValuesTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        # the placeholder is the first node: a bind() that fails there leaves the value of the bind before
+        stmt.prepare("begin :r := dbms_lob.getlength(%v); end;");
+        stmt.bind(Type::Int, large(5000));
+        stmt.exec();
+        assertEq(5000, stmt.getOutput().r, "bound");
+        assertThrows("BIND-ERROR", \stmt.bind(), ({"type": 1}, large(6000)));
+        stmt.bindPlaceholders(Type::Int);
+        # the value of the bind before is still bound
+        assertRefused(\stmt.exec());
+        stmt.bindValues(large(7000));
+        stmt.exec();
+        assertEq(7000, stmt.getOutput().r, "bound again");
+    }
+
+    # bindPlaceholders() binds all nodes again: a temporary CLOB and an integer over 32 bits (bound as a string)
+    private rebindTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("begin :r := dbms_lob.getlength(%v) || '-' || %v; end;");
+        stmt.bindPlaceholders(Type::String);
+        stmt.bindValues(large(5000), 9999999999);
+        for (int i = 0; i < 3; ++i) {
+            stmt.exec();
+            assertEq("5000-9999999999", stmt.getOutput().r, sprintf("execution %d", i + 1));
+            stmt.bindPlaceholders(Type::String);
+        }
+    }
+
+    private inOutRebindTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+
+        string proc = sprintf("P_INOUT_%d", getpid());
+        ds.exec("create or replace procedure " + proc + " (s in out varchar2) is begin s := s || 'x'; end;");
+        on_exit {
+            Datasource admin(ENV.QORE_DB_CONNSTR_ORACLE);
+            admin.exec("drop procedure " + proc);
+            admin.commit();
+        }
+        stmt.prepare("begin " + proc + "(:r); end;");
+        stmt.bindPlaceholders({"type": "string", "value": "a"});
+        stmt.exec();
+        assertEq("ax", stmt.getOutput().r, "first value");
+        stmt.bindPlaceholders({"type": "string", "value": "b"});
+        stmt.exec();
+        assertEq("bx", stmt.getOutput().r, "second value");
+        stmt.bindPlaceholders({"type": "string"});
+        stmt.exec();
+        assertEq("x", stmt.getOutput().r, "no value");
+    }
+}

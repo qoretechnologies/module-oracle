@@ -4,6 +4,64 @@
 
     @tableofcontents
 
+    @section oracle3_5_0 oracle Driver Version 3.5.0
+    - a connection from sandboxed code to a server that the network policy allows by its host name can log in
+      (see @ref ora_sandbox_connections_redirect)
+    - a connection from sandboxed code is refused if it has Transparent Application Failover, by \c FAILOVER_MODE in the
+      connect descriptor or by the settings of the service, or if a part of its connect string is not a plain value
+      (see @ref ora_sandbox_connections_refused)
+    - a sandbox or thread interrupt arriving during a commit (\c Datasource::commit(),
+      @ref Qore::Oracle::AQQueue::commit() "AQQueue::commit()", or direct-path finish) does not cancel the
+      in-flight commit; interrupts are checked before the commit is sent (see @ref oracle_cancellation)
+    - added the \c max_response_size datasource option (default \c 0 = no limit) to cap single-query result size
+      (including streaming \c BLOB and \c CLOB reads) and raise \c DBI:ORACLE:RESPONSE-SIZE-ERROR when exceeded
+      (see @ref oracle_response_size, <a href="https://github.com/qoretechnologies/qore/issues/10299">qore#10299</a>)
+    - buffer allocations in LOB and result-column paths are checked before the buffers are passed to OCI
+    - errors of refused, failed, and lost Oracle connections emit fixed neutral text (keeping server error codes
+      without Oracle client, TNS, or server diagnostic text, and omitting client/TNS error codes when no connection was
+      made) for restricted callers
+      (<a href="https://github.com/qoretechnologies/qore/issues/10174">qore#10174</a>)
+    - a statement that was prepared or bound when another call connected to the server again is prepared again on the
+      new session before it is bound or executed, and @ref Qore::SQL::SQLStatement::affectedRows()
+      "SQLStatement::affectedRows()" of a statement whose handle was freed with a lost connection raises
+      \c DBI:ORACLE:OUTPUT-ERROR (see @ref ora_lost_connection_handling)
+    - the type descriptions of a session that ended with a lost connection or \c ORA-12609 are kept until no object
+      or collection of the session is left, and a new session describes its types again
+    - input arrays of binary values of up to 4000 bytes per value are bound directly as \c RAW without temporary
+      BLOBs; empty binaries and empty strings in input arrays are bound as SQL \c NULL; <tt>EMPTY_BLOB()</tt> in SQL
+      stores an empty BLOB that is not \c NULL
+      (<a href="https://github.com/qoretechnologies/qore/issues/882">qore#882</a>)
+    - supported binding relative date values (single values, lists with \c NULL, and scalar values in list binds)
+      as Oracle \c INTERVAL \c DAY \c TO \c SECOND and \c INTERVAL \c YEAR \c TO \c MONTH values
+      (<a href="https://github.com/qoretechnologies/qore/issues/402">qore#402</a>)
+    - read and bound Oracle \c NUMBER values (including columnar reads, placeholders, array binds, objects, and
+      collections) in Oracle's binary \c OCINumber (\c SQLT_VNU) format, with all
+      significant digits and independently of the session's \c NLS_NUMERIC_CHARACTERS setting; \c string-numbers
+      mode returns canonical C-locale decimal strings (with leading zero before \c '.' and lowercase \c 'e'
+      for scientific exponents)
+      (<a href="https://github.com/qoretechnologies/qore/issues/376">qore#376</a>)
+    - a prepared statement whose bind failed is not executed until it is bound again (see @ref ora_failed_bind)
+    - a value or placeholder of a prepared statement that is bound again (ex: the values when
+      \c SQLStatement::bindPlaceholders() is called) frees its former temporary LOB and buffers first
+    - a placeholder bound again has only the value given to the new bind (none if it is given without a value)
+    - an in/out placeholder of type \c "binary" or \c "blob" with an input value is bound with room for its output
+      value; the bytes of a string given as its value are bound as they are
+    - a placeholder bound again after an execution that gave it a \c NULL value is bound with its new value
+    - output values can be read more than once, except a result set, and only after a successful execution (see
+      @ref ora_output_values)
+    - a statement is prepared and bound again with new bind handles when its connection was lost and made again
+    - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
+      not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
+      @ref ora_lost_connection_handling)
+    - @ref Qore::SQL::SQLStatement::getOutput() "SQLStatement::getOutput()" returns a result set as a hash of columns
+      and @ref Qore::SQL::SQLStatement::getOutputRows() "SQLStatement::getOutputRows()" as a list of rows also if the
+      other method was called first (see @ref ora_output_values)
+    - \c NCLOB values can be read; before, the exception \c ORA-24806 was raised
+    - <tt>EMPTY_CLOB()</tt> and <tt>EMPTY_BLOB()</tt> in a query and empty LOBs in objects and collections are read as
+      empty values; before, an exception was raised
+    - \c INTERVAL \c YEAR \c TO \c MONTH values in objects and collections can be read
+    - %Qore 3.0 is the required version
+
     @section oracle3_4_3 oracle Driver Version 3.4.3
     - if the connection is lost in a call that can commit, the exceptions have the key \c commit_outcome_unknown in
       their \c arg hash, as the server may have committed; a \c COMMIT executed as an SQL statement is no longer
