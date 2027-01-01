@@ -216,34 +216,9 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
             return bin.release();
         }
 
-        case SQLT_CLOB: {
-            if (max_limit > 0) {
-                uint64_t rem_before = stmt.getRemainingResponseBytes();
-                uint64_t rem = rem_before;
-                QoreStringNode* s = stmt.getData()->readClob((OCILobLocator*)buf.ptr, stmt.getEncoding(), xsink,
-                    &rem, max_limit);
-                if (!s) {
-                    return QoreValue();
-                }
-                stmt.consumeResponseBytes(rem_before - rem);
-                return s;
-            }
-            return stmt.getData()->readClob((OCILobLocator*)buf.ptr, stmt.getEncoding(), xsink);
-        }
-
-        case SQLT_BLOB: {
-            if (max_limit > 0) {
-                uint64_t rem_before = stmt.getRemainingResponseBytes();
-                uint64_t rem = rem_before;
-                BinaryNode* b = stmt.getData()->readBlob((OCILobLocator*)buf.ptr, xsink, &rem, max_limit);
-                if (!b) {
-                    return QoreValue();
-                }
-                stmt.consumeResponseBytes(rem_before - rem);
-                return b;
-            }
-            return stmt.getData()->readBlob((OCILobLocator*)buf.ptr, xsink);
-        }
+        case SQLT_CLOB:
+        case SQLT_BLOB:
+            return stmt.readLob((OCILobLocator*)buf.ptr, dtype == SQLT_CLOB, xsink);
 
         case SQLT_LNG: {
             ValueHolder v(buf.lng->takeValue(), xsink);

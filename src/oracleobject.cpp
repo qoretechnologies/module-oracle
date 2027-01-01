@@ -679,6 +679,31 @@ const char* get_typinf_name(OCI_Object* obj) {
     return obj->typinf->name;
 }
 
+//! returns the size of a date, timestamp, or interval value in the server's format, as it is counted for columns
+static uint64_t get_nty_date_size(const OCI_Column* col) {
+    switch (col->type) {
+        case OCI_CDT_TIMESTAMP:
+            return col->ocode == SQLT_TIMESTAMP ? 11 : 13;
+        case OCI_CDT_INTERVAL:
+            return col->ocode == SQLT_INTERVAL_YM ? 5 : 11;
+        default:
+            return 7;
+    }
+}
+
+//! reads a LOB attribute or element in blocks, counted against the response size limit of \a budget_stmt, if any
+static QoreValue read_nty_lob(QoreOracleConnection* conn, OCI_Lob* lob, QoreOracleStatement* budget_stmt,
+        ExceptionSink* xsink) {
+    const bool clob = lob->type != OCI_BLOB;
+    if (budget_stmt) {
+        return budget_stmt->readLob(lob->handle, clob, xsink);
+    }
+    if (clob) {
+        return conn->readClob(lob->handle, conn->ds.getQoreEncoding(), xsink);
+    }
+    return conn->readBlob(lob->handle, xsink);
+}
+
 QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSink* xsink,
         QoreOracleStatement* budget_stmt) {
     ReferenceHolder<QoreHashNode> rv(new QoreHashNode(autoTypeInfo), xsink);
@@ -820,6 +845,9 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
             case SQLT_INTERVAL_DS:
     #endif
             {
+                if (check_budget && budget_stmt->accountResponseBytes(get_nty_date_size(col), xsink)) {
+                    return nullptr;
+                }
                 // timestamps-like dates
                 if (col->type == OCI_CDT_TIMESTAMP) {
                     OCI_Timestamp *dt = OCI_ObjectGetTimestamp2(&conn->ocilib, obj, cname, xsink);
@@ -902,49 +930,12 @@ QoreHashNode* objToQore(QoreOracleConnection* conn, OCI_Object* obj, ExceptionSi
                 }
                 ON_BLOCK_EXIT(OCI_LobFree, &conn->ocilib, l, xsink);
 
-                // The returned value is in bytes for BLOBS and characters for CLOBS/NCLOBs
-
-                int64 tl = (int64)OCI_LobGetLength(&conn->ocilib, l, xsink);
-                if (!tl) {
-                    if (!*xsink)
-                        conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to retrieve length for LOB attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), cname);
+                // read in blocks as the values of LOB columns: no buffer is allocated for the whole LOB
+                ValueHolder v(read_nty_lob(conn, l, budget_stmt, xsink), xsink);
+                if (*xsink) {
                     return nullptr;
                 }
-                // Check max_response_size BEFORE preallocating the full LOB buffer (qore#10299)
-                if (check_budget && budget_stmt->accountResponseBytes(static_cast<uint64_t>(tl), xsink)) {
-                    return nullptr;
-                }
-                if (tl >= (1ll << 32)) {
-                    conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s cannot use OCILib LOB APIs to read a LOB of size " QLLD, get_typinf_schema(obj), get_typinf_name(obj), tl);
-                    return nullptr;
-                }
-
-                const QoreEncoding* enc = conn->ds.getQoreEncoding();
-                bool is_clob = col->ocode == SQLT_CLOB;
-                unsigned int char_len = (unsigned int)tl;
-                unsigned int byte_len = is_clob ? char_len * enc->getMaxCharWidth() : char_len;
-
-                SimpleRefHolder<BinaryNode> b(new BinaryNode);
-                if (b->preallocate(byte_len)) {
-                    conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to allocate %d bytes for LOB attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), byte_len, cname);
-                    return nullptr;
-                }
-
-                if (!OCI_LobRead2(&conn->ocilib, l, (void*)b->getPtr(), &char_len, &byte_len, xsink)) {
-                    if (!*xsink)
-                        conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Object of type %s.%s failed to fetch %d bytes for LOB attribute '%s'", get_typinf_schema(obj), get_typinf_name(obj), byte_len, cname);
-                    return nullptr;
-                }
-                if (check_budget && is_clob && static_cast<uint64_t>(byte_len) > static_cast<uint64_t>(tl)
-                        && budget_stmt->accountResponseBytes(static_cast<uint64_t>(byte_len) - static_cast<uint64_t>(tl), xsink)) {
-                    return nullptr;
-                }
-
-                if (is_clob)
-                    rv->setKeyValue(cname, new QoreStringNode((char*)b->giveBuffer(), byte_len, byte_len, enc), xsink);
-                else
-                    rv->setKeyValue(cname, b.release(), xsink);
-
+                rv->setKeyValue(cname, v.release(), xsink);
                 break;
             }
 
@@ -1569,6 +1560,9 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
             case SQLT_INTERVAL_DS:
 #endif
             {
+                if (check_budget && budget_stmt->accountResponseBytes(get_nty_date_size(col), xsink)) {
+                    return nullptr;
+                }
                 // timestamps-like dates
                 if (col->type == OCI_CDT_TIMESTAMP) {
                     OCI_Timestamp* dt = OCI_ElemGetTimestamp2(&conn->ocilib, e);
@@ -1648,49 +1642,12 @@ QoreListNode* collToQore(QoreOracleConnection* conn, OCI_Coll* obj, ExceptionSin
                 }
                 ON_BLOCK_EXIT(OCI_LobFree, &conn->ocilib, l, xsink);
 
-                // The returned value is in bytes for BLOBS and characters for CLOBS/NCLOBs
-
-                int64 tl = (int64)OCI_LobGetLength(&conn->ocilib, l, xsink);
-                if (!tl) {
-                    if (!*xsink)
-                        conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to retrieve LOB length for collection", get_typinf_schema(obj), get_typinf_name(obj));
-                    return 0;
-                }
-                // Check max_response_size BEFORE preallocating the full LOB buffer (qore#10299)
-                if (check_budget && budget_stmt->accountResponseBytes(static_cast<uint64_t>(tl), xsink)) {
+                // read in blocks as the values of LOB columns: no buffer is allocated for the whole LOB
+                ValueHolder v(read_nty_lob(conn, l, budget_stmt, xsink), xsink);
+                if (*xsink) {
                     return nullptr;
                 }
-                if (tl >= (1ll << 32)) {
-                    conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s cannot use OCILib LOB APIs to read a LOB of size " QLLD, get_typinf_schema(obj), get_typinf_name(obj), tl);
-                    return nullptr;
-                }
-
-                const QoreEncoding* enc = conn->ds.getQoreEncoding();
-                bool is_clob = col->ocode == SQLT_CLOB;
-                unsigned int char_len = (unsigned int)tl;
-                unsigned int byte_len = is_clob ? char_len * enc->getMaxCharWidth() : char_len;
-
-                SimpleRefHolder<BinaryNode> b(new BinaryNode);
-                if (b->preallocate(byte_len)) {
-                    conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to allocate %d bytes for collection", get_typinf_schema(obj), get_typinf_name(obj), byte_len);
-                    return nullptr;
-                }
-
-                if (!OCI_LobRead2(&conn->ocilib, l, (void*)b->getPtr(), &char_len, &byte_len, xsink)) {
-                    if (!*xsink)
-                        conn->raiseMaskedException(xsink, "FETCH-NTY-ERROR", "Collection %s.%s failed to fetch %d bytes for collection", get_typinf_schema(obj), get_typinf_name(obj), byte_len);
-                    return nullptr;
-                }
-                if (check_budget && is_clob && static_cast<uint64_t>(byte_len) > static_cast<uint64_t>(tl)
-                        && budget_stmt->accountResponseBytes(static_cast<uint64_t>(byte_len) - static_cast<uint64_t>(tl), xsink)) {
-                    return nullptr;
-                }
-
-                if (is_clob)
-                    rv->setEntry(rv->size(), new QoreStringNode((char*)b->giveBuffer(), byte_len, byte_len, enc), xsink);
-                else
-                    rv->setEntry(rv->size(), b.release(), xsink);
-
+                rv->setEntry(rv->size(), v.release(), xsink);
                 break;
             }
 

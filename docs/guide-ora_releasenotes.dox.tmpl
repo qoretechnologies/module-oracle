@@ -53,6 +53,10 @@
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)
+    - \c NCLOB values can be read; before, the exception \c ORA-24806 was raised
+    - <tt>EMPTY_CLOB()</tt> and <tt>EMPTY_BLOB()</tt> in a query and empty LOBs in objects and collections are read as
+      empty values; before, an exception was raised
+    - \c INTERVAL \c YEAR \c TO \c MONTH values in objects and collections can be read
     - %Qore 3.0 is the required version
 
     @section oracle3_4_3 oracle Driver Version 3.4.3

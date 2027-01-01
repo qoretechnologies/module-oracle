@@ -20,6 +20,10 @@ class OracleResponseSizeTest inherits QUnit::Test {
         addTestCase("max_response_size boundary on VARCHAR2, BLOB, CLOB, and SQLStatement", \testResponseSizeBoundary());
         addTestCase("nested CURSOR(), Oracle OBJECT/COLLECTION (string & LOB), and lowered limit on open SQLStatement",
             \testNestedCursorObjectAndLoweredLimit());
+        addTestCase("the count of result sets given as statements", \testStatementResultSets());
+        addTestCase("a result with exactly the size of the limit", \testExactLimit());
+        addTestCase("dates, timestamps, and intervals in objects and collections", \testObjectDates());
+        addTestCase("LOBs in objects and collections", \testObjectLobs());
         addTestCase("connection remains usable after DBI:ORACLE:RESPONSE-SIZE-ERROR", \testConnectionRecovery());
         addTestCase("SQLStatement open during ds.rollback/commit/close and DatasourcePool (no deadlock)",
             \testSqlStatementOpenDuringDatasourceLifecycle());
@@ -271,6 +275,169 @@ class OracleResponseSizeTest inherits QUnit::Test {
             stmt.fetchRows(1);
         }, NOTHING, "lowering max_response_size below already-fetched bytes refuses next row without underflow");
         stmt.close();
+    }
+
+    #! Checks that the query succeeds with a limit of the given size and fails with one byte less
+    private checkSize(Datasource ds, int size, string sql, string label) {
+        on_exit ds.setOption("max_response_size", 0);
+        ds.setOption("max_response_size", size);
+        assertTrue(exists ds.selectRow(sql), label + " within the limit");
+        ds.setOption("max_response_size", size - 1);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", sprintf("limit of %d bytes", size - 1), sub () {
+            ds.selectRow(sql);
+        }, NOTHING, label + " with one byte over the limit");
+    }
+
+    testStatementResultSets() {
+        Datasource ds = openDs(150);
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        string query = "select rpad('a', 100, 'a') s from dual";
+        stmt.prepare(sprintf("begin open :r1 for %s; open :r2 for %s; end;", query, query));
+        stmt.bindPlaceholders("resultset", "resultset");
+        stmt.exec();
+        hash<auto> h = stmt.getOutput();
+        SQLStatement rs1 = h.r1;
+        SQLStatement rs2 = h.r2;
+        on_exit rs2.close();
+        assertEq(1, rs1.fetchRows().size(), "the first result set fits into the limit");
+        # closing a result set does not start the count of the statement again
+        rs1.close();
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "limit of 150 bytes", \rs2.fetchRows(), NOTHING,
+            "both result sets together exceed the limit");
+
+        # a new statement in the object has its own count
+        for (int i = 0; i < 3; ++i) {
+            rs1.prepare(query);
+            rs1.exec();
+            assertEq(1, rs1.fetchRows().size(), "execution " + i);
+            rs1.close();
+        }
+
+        # and the next execution of the outer statement starts again
+        stmt.exec();
+        SQLStatement rs3 = stmt.getOutput().r1;
+        on_exit rs3.close();
+        assertEq(1, rs3.fetchRows().size(), "executed again");
+    }
+
+    testExactLimit() {
+        Datasource ds = openDs(0);
+        on_exit {
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        checkSize(ds, 100, "select rpad('a', 92, 'a') s from dual", "a string");
+        assertEq({"c": "", "b": binary()}, ds.selectRow("select empty_clob() c, empty_blob() b from dual"));
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, null n from dual", "a NULL at the end");
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, empty_clob() c from dual", "an empty CLOB at the end");
+        checkSize(ds, 50, "select rpad('a', 34, 'a') s, empty_blob() b from dual", "an empty BLOB at the end");
+        checkSize(ds, 50, "select to_clob(rpad('a', 42, 'a')) c from dual", "a CLOB");
+        checkSize(ds, 87, "select date '2026-01-02' a, timestamp '2026-01-02 03:04:05' b, "
+            "timestamp '2026-01-02 03:04:05 +01:00' c, interval '1-2' year to month d, "
+            "interval '1 02:03:04' day to second e from dual", "dates as columns");
+    }
+
+    testObjectDates() {
+        Datasource ds = openDs(0);
+        int pid = getpid();
+        string obj_type = sprintf("o_ora_dates_%d", pid);
+        string coll_type = sprintf("c_ora_dates_%d", pid);
+        string coll_ids_type = sprintf("c_ora_ids_%d", pid);
+        string coll_iym_type = sprintf("c_ora_iym_%d", pid);
+        on_exit {
+            foreach string type in ((obj_type, coll_type, coll_ids_type, coll_iym_type)) {
+                try { ds.exec("DROP TYPE " + type); } catch () {}
+            }
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (a DATE, b TIMESTAMP, c TIMESTAMP WITH TIME ZONE, "
+            "d TIMESTAMP WITH LOCAL TIME ZONE, e INTERVAL YEAR TO MONTH, f INTERVAL DAY TO SECOND)", obj_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF DATE", coll_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF INTERVAL DAY TO SECOND", coll_ids_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF INTERVAL YEAR TO MONTH", coll_iym_type));
+
+        # the values are the same as in columns
+        string values = "date '2026-01-02' a, timestamp '2026-01-02 03:04:05' b, "
+            "timestamp '2026-01-02 03:04:05 +01:00' c, interval '1-2' year to month e, "
+            "interval '1 02:03:04' day to second f";
+        hash<auto> columns = ds.selectRow("SELECT " + values + " FROM dual");
+        assertEq(1Y + 2M, columns.e);
+        hash<auto> obj = ds.selectRow(sprintf("SELECT %s(a, b, c, null, e, f) o FROM (SELECT %s FROM dual)", obj_type,
+            values)).o;
+        map assertEq(columns.$1, obj.($1.upr()) ?? obj.$1, "attribute " + $1), keys columns;
+
+        # 8 bytes for the object and for each attribute, and the values as in columns: 7, 11, 13, 13, 5, 11
+        checkSize(ds, 8 + 6 * 8 + 60, sprintf("SELECT %s(date '2026-01-02', timestamp '2026-01-02 03:04:05', "
+            "timestamp '2026-01-02 03:04:05 +01:00', timestamp '2026-01-02 03:04:05 +01:00', "
+            "interval '1-2' year to month, interval '1 02:03:04' day to second) o FROM dual", obj_type), "an object");
+        # a NULL has no value
+        checkSize(ds, 8 + 6 * 8 + 7, sprintf("SELECT %s(date '2026-01-02', null, null, null, null, null) o FROM dual",
+            obj_type), "an object with NULLs");
+        checkSize(ds, 8 + 3 * (8 + 7), sprintf("SELECT %s(date '2026-01-02', date '2026-01-03', date '2026-01-04') c "
+            "FROM dual", coll_type), "a collection of dates");
+        assertEq((1Y + 2M, 3M), ds.selectRow(sprintf("SELECT %s(interval '1-2' year to month, interval '3' month) c "
+            "FROM dual", coll_iym_type)).c, "a collection of intervals with years and months");
+        checkSize(ds, 8 + 2 * (8 + 5), sprintf("SELECT %s(interval '1-2' year to month, interval '3' month) c "
+            "FROM dual", coll_iym_type), "a collection of intervals with years and months");
+        checkSize(ds, 8 + 2 * (8 + 11), sprintf("SELECT %s(interval '1' day, interval '2' day) c FROM dual",
+            coll_ids_type), "a collection of intervals");
+    }
+
+    testObjectLobs() {
+        Datasource ds = openDs(0);
+        int pid = getpid();
+        string tname = sprintf("t_ora_lobs_%d", pid);
+        string obj_type = sprintf("o_ora_lobs_%d", pid);
+        string coll_type = sprintf("c_ora_lobs_%d", pid);
+        on_exit {
+            try { ds.exec("DROP TABLE " + tname); } catch () {}
+            foreach string type in ((obj_type, coll_type)) {
+                try { ds.exec("DROP TYPE " + type); } catch () {}
+            }
+            try { ds.rollback(); } catch () {}
+            ds.close();
+        }
+        ds.exec(sprintf("CREATE TABLE %s (id NUMBER PRIMARY KEY, c CLOB, n NCLOB, b BLOB)", tname));
+        ds.exec(sprintf("CREATE TYPE %s AS OBJECT (c CLOB, n NCLOB, b BLOB)", obj_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF CLOB", coll_type));
+
+        # more characters than one block of the reader, with characters of more than one byte at different offsets
+        string text = strmul("aé€", 30000);
+        binary bin = binary(strmul("L", 70000));
+        ds.exec(sprintf("INSERT INTO %s (id, c, n, b) VALUES (1, %%v, %%v, %%v)", tname), text, text, bin);
+        ds.exec(sprintf("INSERT INTO %s (id, c, n, b) VALUES (2, empty_clob(), empty_clob(), empty_blob())", tname));
+        ds.commit();
+
+        hash<auto> columns = ds.selectRow(sprintf("SELECT c, n, b FROM %s WHERE id = 1", tname));
+        assertEq(90000, columns.c.length());
+        assertEq(text, columns.c, "CLOB column");
+        assertEq(text, columns.n, "NCLOB column");
+        string obj_sql = sprintf("SELECT %s(c, n, b) o FROM %s WHERE id = ", obj_type, tname);
+        hash<auto> obj = ds.selectRow(obj_sql + "1").o;
+        assertEq(text, obj.C ?? obj.c, "CLOB attribute");
+        assertEq(text, obj.N ?? obj.n, "NCLOB attribute");
+        assertEq(bin, obj.B ?? obj.b, "BLOB attribute");
+        string coll_sql = sprintf("SELECT %s(c, c) c FROM %s WHERE id = 1", coll_type, tname);
+        assertEq((text, text), ds.selectRow(coll_sql).c, "CLOB elements");
+
+        # the bytes of the values are counted, not their characters
+        int size = text.size();
+        assertGt(90000, size, "characters with more than one byte");
+        checkSize(ds, 8 + 3 * 8 + 2 * size + 70000, obj_sql + "1", "an object with LOBs");
+        checkSize(ds, 8 + 2 * (8 + size), coll_sql, "a collection of CLOBs");
+
+        # empty LOBs are values, as in columns
+        hash<auto> empty = ds.selectRow(obj_sql + "2").o;
+        assertEq("", empty.C ?? empty.c, "empty CLOB attribute");
+        assertEq("", empty.N ?? empty.n, "empty NCLOB attribute");
+        assertEq(binary(), empty.B ?? empty.b, "empty BLOB attribute");
+        checkSize(ds, 8 + 3 * 8, obj_sql + "2", "an object with empty LOBs");
     }
 
     testConnectionRecovery() {

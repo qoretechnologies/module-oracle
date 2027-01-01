@@ -697,6 +697,27 @@ QoreHashNode* QoreOracleStatement::fetchRow(OraResultSet& resultset, ExceptionSi
     return h.release();
 }
 
+QoreValue QoreOracleStatement::readLob(OCILobLocator* lobp, bool clob, ExceptionSink* xsink) {
+    const int64 limit = getMaxResponseSize();
+    const uint64_t before = getRemainingResponseBytes();
+    uint64_t remaining = before;
+    uint64_t* rem = limit > 0 ? &remaining : nullptr;
+
+    ValueHolder rv(xsink);
+    if (clob) {
+        rv = getData()->readClob(lobp, getEncoding(), xsink, rem, limit);
+    } else {
+        rv = getData()->readBlob(lobp, xsink, rem, limit);
+    }
+    if (*xsink) {
+        return QoreValue();
+    }
+    if (rem) {
+        consumeResponseBytes(before - remaining);
+    }
+    return rv.release();
+}
+
 QoreListNode* QoreOracleStatement::fetchRows(ExceptionSink* xsink) {
     OraResultSetHelper resultset(*this, "QoreOracleStatement::fetchRows():params", xsink);
     if (*xsink) {
@@ -838,8 +859,9 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
         return nullptr;
 
     // setup temporary row to accept values
-    if (resultset.define("QoreOracleStatement::fetchColumns():define", xsink))
+    if (resultset.define("QoreOracleStatement::fetchColumns():define", xsink)) {
         return nullptr;
+    }
 
     int num_rows = 0;
 

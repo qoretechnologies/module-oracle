@@ -12,7 +12,7 @@
       collection attributes/elements, and LOB chunks arrive, matching the \c pgsql driver.
     - When \c 0 (the default), no limit is enforced and queries run with no additional overhead.
     - For \c BLOB and \c CLOB columns, the limit is checked inside the streaming \c OCILobRead() callbacks before
-      appending each chunk (and before preallocating LOB attributes/elements inside Oracle objects and collections),
+      appending each chunk, also for LOB attributes and elements inside Oracle objects and collections,
       aborting immediately if it would exceed \c max_response_size and raising \c DBI:ORACLE:RESPONSE-SIZE-ERROR
       naming \c max_response_size and the limit.
     - Note that legacy \c LONG and \c LONG \c RAW column values are read completely into memory by OCI piecewise fetch
