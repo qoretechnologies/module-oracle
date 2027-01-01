@@ -369,13 +369,14 @@ public:
                 return 0;
 
             case OracleColumnarKind::Decimal128: {
-                const char* s = (const char*)column->buf.ptr;
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
                 if (column->stmt.getMaxResponseSize() > 0
-                        && column->stmt.accountResponseBytes(8 + (s ? strlen(s) : 0), xsink)) {
+                        && column->stmt.accountResponseBytes(8 + nstr.size(), xsink)) {
                     return -1;
                 }
                 QoreBufferDecimal128 value;
-                if (oracle_columnar_parse_decimal128(s, column->precision,
+                if (oracle_columnar_parse_decimal128(nstr.c_str(), column->precision,
                         column->scale, name.c_str(), value, xsink)) {
                     return -1;
                 }
@@ -385,11 +386,12 @@ public:
             }
 
             case OracleColumnarKind::NumberOptimal: {
-                const char* s = (const char*)column->buf.ptr;
+                QoreString nstr;
+                QoreOracleConnection::ociNumberToString((const OCINumber*)column->buf.ptr, nstr);
                 int64 value;
-                if (oracle_columnar_parse_int64(s, value)) {
+                if (oracle_columnar_parse_int64(nstr.c_str(), value)) {
                     if (column->stmt.getMaxResponseSize() > 0
-                            && column->stmt.accountResponseBytes(8 + (s ? strlen(s) : 0), xsink)) {
+                            && column->stmt.accountResponseBytes(8 + nstr.size(), xsink)) {
                         return -1;
                     }
                     storage->int_values.push_back(value);
@@ -893,6 +895,11 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
             l->push(n, xsink);
             if (*xsink)
                 break;
+        }
+        // a value that cannot be read ends the fetch: a read that finds the connection lost can end with the
+        // columns of the statement deleted, so that neither the columns nor the statement handle are used again
+        if (*xsink) {
+            break;
         }
 
         ++num_rows;

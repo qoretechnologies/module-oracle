@@ -146,6 +146,12 @@ python3 -B -W error test/test_aq_notify_registry.py -v
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Fri Jan 01 2027 David Nichols <david@qore.org> - 3.5.0-1
+- Add the max_response_size option.
+- Bind and read NUMBER values in Oracle's binary format; bind relative dates as intervals.
+- Bind statements again after a failed bind or on a new session before they are executed.
+- Check the servers of connections from sandboxed code by the policy of the sandbox.
+
 * Wed Dec 23 2026 David Nichols <david@qore.org> - 3.4.3-1
 - Report commits with an unknown outcome after a lost connection.
 - Fix a possible crash when the connection is lost in a direct path load.

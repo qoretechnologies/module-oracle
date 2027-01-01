@@ -98,6 +98,11 @@ static sb4 ora_dynamic_bind_placeholder_callback(void* ictxp, OCIBind* bindp, ub
 int OraBindNode::setPlaceholder(QoreValue v, ExceptionSink* xsink) {
     //printd(5, "OraBindNode::setPlaceholder() this: %p v: (%s)\n", this, v.getTypeName());
     resetPlaceholder(xsink, false);
+    // the input value of the former bind is released: a placeholder bound without a value has none
+    if (value) {
+        value.discard(xsink);
+        value = QoreValue();
+    }
 
     assert(!array);
 
@@ -159,6 +164,14 @@ int OraBindNode::setPlaceholder(QoreValue v, ExceptionSink* xsink) {
 }
 
 void OraBindNode::clearPlaceholder(ExceptionSink* xsink) {
+    if (array) {
+        del(xsink);
+        if (alt_output) {
+            alt_output = false;
+        }
+        dtype = 0;
+        return;
+    }
     if (dtype) {
         // free buffer data if any
         del(xsink);
@@ -168,6 +181,16 @@ void OraBindNode::clearPlaceholder(ExceptionSink* xsink) {
         }
         dtype = 0;
     }
+}
+
+void OraBindNode::freeBind(ExceptionSink* xsink) {
+    clearOutput(xsink);
+    if (isValue()) {
+        resetValue(xsink);
+        return;
+    }
+    data.resetBind();
+    clearPlaceholder(xsink);
 }
 
 void OraBindNode::resetPlaceholder(ExceptionSink* xsink, bool free_name) {
@@ -186,6 +209,9 @@ int OraBindNode::set(QoreValue v, ExceptionSink* xsink) {
 }
 
 void OraBindNode::clear(ExceptionSink* xsink, bool free_name) {
+    clearOutput(xsink);
+    // the bind handle was freed with the statement handle
+    bndp = nullptr;
     if (isValue()) {
         resetValue(xsink);
     } else {
@@ -194,6 +220,7 @@ void OraBindNode::clear(ExceptionSink* xsink, bool free_name) {
 }
 
 void OraBindNode::reset(ExceptionSink* xsink, bool free_name) {
+    clearOutput(xsink);
     if (value) {
         value.discard(xsink);
         value = QoreValue();
@@ -219,8 +246,24 @@ int OraBindNode::bindDate(int pos, ExceptionSink* xsink) {
 void OraBindNode::bind(int pos, ExceptionSink* xsink) {
     //printd(5, "OBN::bind() pos: %d type: %s value: (%s)\n", pos, isValue() ? "value" : "placeholder",
     //  value.getTypeName());
+    // a node that is bound again (ex: by bindPlaceholders() after bindValues(), as all nodes are bound) frees its
+    // former bind first, and no NULL mark of the execution before is kept
+    freeBind(xsink);
+    ind = 0;
+    indicator = 0;
+    if (*xsink) {
+        return;
+    }
+
     if (isValue()) {
         bindValue(xsink, pos, value);
+        return;
+    }
+
+    // a placeholder whose last bind failed has no type
+    if (!data.ph_type) {
+        xsink->raiseException("BIND-ERROR", "position %d: placeholder '%s' has no type: bind the placeholders first",
+            pos, data.ph_name ? data.ph_name : "<unknown>");
         return;
     }
 
@@ -248,18 +291,8 @@ void OraBindNode::bind(int pos, ExceptionSink* xsink) {
             DateTimeNodeValueHelper tmp(value);
             bindValue(xsink, pos, *tmp, false);
         } else if (data.isType("binary") || data.isType("blob")) {
-            if (value.getType() == NT_BINARY)
-                bindValue(xsink, pos, value, false);
-            else {
-                QoreStringNodeValueHelper tmp(value);
-                if (!tmp->empty()) {
-                    SimpleRefHolder<BinaryNode> bt(new BinaryNode((void*)tmp->c_str(), tmp->size()));
-                    bindValue(xsink, pos, *bt, false);
-                }
-                else {
-                    bindPlaceholder(pos, xsink);
-                }
-            }
+            // an in/out binary value is bound in an OCIRaw buffer with room for the output, as it is read and freed
+            bindBinaryPlaceholder(pos, xsink);
         } else if (data.isType("integer")) {
             if (value.getType() == NT_INT)
                 bindValue(xsink, pos, value, false);
@@ -319,6 +352,7 @@ public:
     }
 
     DLLLOCAL void setDynamic(int i, T* p) {
+        freeEntry(ptrvec[i]);
         ptrvec[i] = (size_t)p;
     }
 
@@ -331,11 +365,26 @@ public:
     }
 
     DLLLOCAL void resize(size_t size) {
+        for (size_t i = size; i < ptrvec.size(); ++i) {
+            freeEntry(ptrvec[i]);
+        }
         ptrvec.resize(size);
     }
 
     DLLLOCAL void clear() {
+        for (size_t& v : ptrvec) {
+            freeEntry(v);
+        }
         ptrvec.clear();
+    }
+
+private:
+    //! frees an entry that the vector owns (not a static entry, which has the low bit set)
+    DLLLOCAL static void freeEntry(size_t& v) {
+        if (v && !(v & 1)) {
+            free((T*)v);
+        }
+        v = 0;
     }
 };
 
@@ -411,7 +460,9 @@ public:
 
         // bind as a string
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         assert(strvec.size() == l->size());
         //printd(5, "DynamicArrayBindString::setupBind() this: %p size: %d\n", this, (int)l->size());
@@ -430,7 +481,9 @@ public:
         alen_list.resize(bn.stmt.getArraySize());
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, DBI_DEFAULT_STR_LEN + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, DBI_DEFAULT_STR_LEN + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -538,10 +591,14 @@ public:
 
 #if defined(SQLT_BDOUBLE) && defined(USE_NEW_NUMERIC_TYPES)
         bn.dtype = SQLT_BDOUBLE;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #else
         bn.dtype = SQLT_FLT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #endif
 
         return 0;
@@ -617,6 +674,12 @@ public:
             }
 
             const DateTimeNode* d = n.get<const DateTimeNode>();
+            if (d->isRelative()) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found relative date/interval in list element %zu "
+                    "(starting from 0) expecting absolute date; all list elements must be of the same kind to "
+                    "effect an array bind", li.index());
+                return -1;
+            }
 
             assert(!ind_list[li.index()]);
 
@@ -629,9 +692,147 @@ public:
         }
 
         bn.dtype = QORE_SQLT_TIMESTAMP;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         //printd(5, "DynamicArrayBindDate::setupBind() this: %p size: %d\n", this, (int)l->size());
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)vec[iter];
+        *alenp = 0;
+    }
+
+    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
+        assert(false);
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
+        assert(false);
+    }
+
+    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
+        assert(false);
+        return 0;
+    }
+
+    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
+        resetIntern();
+        return 0;
+    }
+};
+
+class DynamicArrayBindInterval : public AbstractDynamicArrayBindData {
+protected:
+    typedef std::vector<OCIInterval*> intvec_t;
+    intvec_t vec;
+    ub4 htype = 0;
+
+    DLLLOCAL void resetIntern() {
+        for (intvec_t::iterator i = vec.begin(), e = vec.end(); i != e; ++i) {
+            if (*i) {
+                OCIDescriptorFree(*i, htype);
+            }
+        }
+        vec.clear();
+    }
+
+public:
+    DLLLOCAL DynamicArrayBindInterval(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
+    }
+
+    DLLLOCAL virtual ~DynamicArrayBindInterval() {
+        resetIntern();
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        vec.resize(l->size(), nullptr);
+
+        QoreOracleConnection* conn = (QoreOracleConnection*)bn.stmt.getData();
+        // First pass: determine whether the list is INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND
+        // (ignoring zero intervals so leading PT0S does not lock out INTERVAL YEAR TO MONTH)
+        bool determined = false;
+        bool is_ym = false;
+        ConstListIterator pre_li(l);
+        while (pre_li.next()) {
+            QoreValue n = pre_li.getValue();
+            qore_type_t t = n.getType();
+            if (t == NT_NOTHING || t == NT_NULL) {
+                continue;
+            }
+            if (t != NT_DATE) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from "
+                    "0) expecting type \"date\"; all list elements must be of the same type to effect an array bind",
+                    n.getTypeName(), pre_li.index());
+                return -1;
+            }
+            const DateTimeNode* d = n.get<const DateTimeNode>();
+            if (!d->isRelative()) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found absolute date in list element %zu (starting from "
+                    "0) expecting relative date/interval; all list elements must be of the same kind to effect an "
+                    "array bind", pre_li.index());
+                return -1;
+            }
+            bool elem_ym = false;
+            if (QoreOracleConnection::classifyInterval(*d, elem_ym, xsink)) {
+                return -1;
+            }
+            qore_tm info;
+            d->getInfo(info);
+            bool is_zero = !info.year && !info.month && !info.day && !info.hour && !info.minute
+                && !info.second && !info.us;
+            if (is_zero) {
+                continue;
+            }
+            if (!determined) {
+                is_ym = elem_ym;
+                determined = true;
+            } else if (elem_ym != is_ym) {
+                xsink->raiseException("ARRAY-BIND-ERROR", "cannot mix INTERVAL YEAR TO MONTH and INTERVAL DAY "
+                    "TO SECOND elements in list element %zu (starting from 0)", pre_li.index());
+                return -1;
+            }
+        }
+        htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+
+        ConstListIterator li(l);
+        while (li.next()) {
+            QoreValue n = li.getValue();
+            qore_type_t t = n.getType();
+
+            if (t == NT_NOTHING || t == NT_NULL) {
+                ind_list[li.index()] = -1;
+                assert(!vec[li.index()]);
+                continue;
+            }
+
+            const DateTimeNode* d = n.get<const DateTimeNode>();
+            assert(!ind_list[li.index()]);
+
+            if (conn->descriptorAlloc((dvoid**)&vec[li.index()], htype,
+                "DynamicArrayBindInterval::setupBindImpl() alloc interval descriptor", xsink)) {
+                return -1;
+            }
+
+            if (is_ym) {
+                if (conn->intervalYearMonthConstruct(vec[li.index()], *d, xsink)) {
+                    return -1;
+                }
+            } else {
+                if (conn->intervalDaySecondConstruct(vec[li.index()], *d, xsink)) {
+                    return -1;
+                }
+            }
+        }
+
+        ub2 sqlt = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+        bn.dtype = sqlt;
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
         return 0;
     }
 
@@ -698,7 +899,9 @@ public:
         }
 
         bn.dtype = SQLT_INT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -730,113 +933,15 @@ public:
     }
 };
 
-/*
-typedef PtrVec<void> BinVec;
-
-class DynamicArrayBindBinary : public AbstractDynamicArrayBindData {
-public:
-    DLLLOCAL DynamicArrayBindBinary(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
-    }
-
-    DLLLOCAL virtual ~DynamicArrayBindBinary() {
-    }
-
-    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
-        alen_list.resize(l->size());
-
-        unsigned max = 0;
-
-        ConstListIterator li(l);
-        while (li.next()) {
-            const AbstractQoreNode* n = li.getValue();
-            qore_type_t t = get_node_type(n);
-
-            if (t == NT_NOTHING || t == NT_NULL) {
-                ind_list[li.index()] = -1;
-                binvec.setDynamic(0);
-                continue;
-            }
-
-            if (t != NT_BINARY) {
-                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element " QLLD " (starting from "
-                    "0) expecting type \"binary\"; all list elements must be of the same type to effect an array "
-                    "bind", n.getTypeName(), li.index());
-                return -1;
-            }
-
-            assert(!ind_list[li.index()]);
-
-            const BinaryNode* b = reinterpret_cast<const BinaryNode*>(n);
-
-            if (b->size() > max)
-                max = b->size();
-
-            alen_list[li.index()] = b->size();
-
-            if (in_only)
-                binvec.setStatic(b->getPtr());
-            else {
-                void* p = malloc(b->size());
-                if (!p) {
-                xsink->outOfMemory();
-                return -1;
-                }
-                memcpy(p, b->getPtr(), b->size());
-                binvec.setDynamic(p);
-            }
-        }
-
-        bn.dtype = SQLT_BIN;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, max, SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC);
-
-        assert(binvec.size() == l->size());
-        //printd(5, "DynamicArrayBindBinary::setupBind() this: %p size: %d\n", this, (int)l->size());
-        return 0;
-    }
-
-    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
-        *bufpp = (void*)binvec.get(iter);
-        *alenp = alen_list[iter];
-        //printd(5, "DynamicArrayBindBinary::bindCallbackImpl() ix: %d bufpp: %p (%s) len: %d\n", iter, bufpp,
-        //  binvec.get(iter), alen_list[iter]);
-    }
-
-    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
-        assert(false);
-        return 0;
-    }
-
-    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
-        assert(false);
-    }
-
-    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
-        assert(false);
-        return 0;
-    }
-
-    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
-        binvec.clear();
-        return 0;
-    }
-
-protected:
-    typedef std::vector<ub4> ub4_list_t;
-    ub4_list_t alen_list;
-
-    BinVec binvec;
-};
-*/
-
 class DynamicArrayBindBinaryGenericLob : public AbstractDynamicArrayBindData {
 public:
     DLLLOCAL DynamicArrayBindBinaryGenericLob(const QoreListNode* l, bool blob)
             : AbstractDynamicArrayBindData(l), lob_type(blob ? SQLT_BLOB : SQLT_CLOB),
             t(blob ? NT_BINARY : NT_STRING), tname(blob ? "binary" : "string") {
-        clear();
     }
 
-    DLLLOCAL virtual ~DynamicArrayBindBinaryGenericLob() {
+    DLLLOCAL ~DynamicArrayBindBinaryGenericLob() override {
+        clear();
     }
 
     DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
@@ -868,6 +973,18 @@ public:
                 return -1;
             }
 
+            void* ptr;
+            size_t size;
+            if (getBindData(ptr, size, n, enc, xsink)) {
+                assert(*xsink);
+                return -1;
+            }
+            // Match direct binds without creating a locator or issuing a zero-byte LOB write.
+            if (in_only && !size) {
+                ind_list[ind] = -1;
+                continue;
+            }
+
             // allocate LOB descriptor
             if (conn->descriptorAlloc((dvoid**)&lhvec[ind], OCI_DTYPE_LOB,
                 "DynamicArrayBindBinaryGenericLob::setupBindImpl() alloc LOB descriptor", xsink)) {
@@ -877,7 +994,8 @@ public:
             assert(lhvec[ind]);
             assert(!ind_list[ind]);
 
-            // create temporary LOB
+            // create temporary LOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, lhvec[ind], OCI_DEFAULT, OCI_DEFAULT,
                 lob_type == SQLT_BLOB ? OCI_TEMP_BLOB : OCI_TEMP_CLOB, FALSE, OCI_DURATION_SESSION),
                 "DynamicArrayBindBinaryGenericLob::setupBindImpl() create temporary LOB", xsink)) {
@@ -886,16 +1004,11 @@ public:
 
             lavec[ind] = true;
 
-            void* ptr;
-            size_t size;
-            if (getBindData(ptr, size, n, enc, xsink)) {
-                assert(*xsink);
-                return -1;
-            }
             //printd(5, "DynamicArrayBindBinaryGenericLob::setupBindImpl() %lu/%lu: descr: %p p: %p len: %lu\n", ind,
             //    l->size(), lhvec[ind], b->getPtr(), b->size());
 
-            // write the buffer data into the CLOB
+            // writeLob() can call checkerr() -> handleError(), which can delete this bind during setup.
+            // On failure return immediately without accessing any members.
             if (conn->writeLob(lhvec[ind], ptr, size, true,
                 "DynamicArrayBindBinaryGenericLob::setupBindImpl() write LOB", xsink)) {
                 return -1;
@@ -903,7 +1016,9 @@ public:
         }
 
         bn.dtype = lob_type;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), lob_type, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), lob_type, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         //printd(5, "DynamicArrayBindBinaryBlob::setupBind() this: %p size: %d (%s)\n", this, (int)l->size(),
         //    lob_type == SQLT_BLOB ? "BLOB" : "CLOB");
@@ -953,13 +1068,16 @@ protected:
     const char* tname;
 
     QoreOracleConnection* conn = nullptr;
+    // the service context of the session that made the temporary LOBs
+    const OCISvcCtx* lob_svchp = nullptr;
 
     DLLLOCAL void clear() {
         for (size_t i = 0; i < lhvec.size(); ++i) {
             if (lhvec[i]) {
-                // temporary LOBs of a lost session were released by the server and cannot be freed
-                if (lavec[i] && !conn->isLost()) {
-                    OCILobFreeTemporary(conn->svchp, conn->errhp, lhvec[i]);
+                // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
+                // on a new session of the connection
+                if (lavec[i] && conn->isCurrentSession(lob_svchp)) {
+                    conn->freeTemporaryLob(lhvec[i]);
                 }
                 OCIDescriptorFree(lhvec[i], OCI_DTYPE_LOB);
             }
@@ -967,6 +1085,7 @@ protected:
         lhvec.clear();
         lavec.clear();
         conn = nullptr;
+        lob_svchp = nullptr;
     }
 
     DLLLOCAL virtual int getBindData(void*& ptr, size_t& size, const QoreValue& n, const QoreEncoding* enc,
@@ -977,6 +1096,63 @@ class DynamicArrayBindBinaryBlob : public DynamicArrayBindBinaryGenericLob {
 public:
     DLLLOCAL DynamicArrayBindBinaryBlob(const QoreListNode* l) : DynamicArrayBindBinaryGenericLob(l, true) {
     }
+
+    DLLLOCAL int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) override {
+        // OCI uses one type for the entire array. Keep the locator path for large or in/out binds.
+        ub4 width = 1;
+        bool direct = in_only;
+        if (direct) {
+            ConstListIterator it(l);
+            while (it.next()) {
+                QoreValue v = it.getValue();
+                if (v.isNullOrNothing()) {
+                    continue;
+                }
+                if (v.getType() != NT_BINARY || v.get<const BinaryNode>()->size() > LOB_THRESHOLD) {
+                    direct = false;
+                    break;
+                }
+                width = std::max(width, static_cast<ub4>(v.get<const BinaryNode>()->size()));
+            }
+        }
+        if (!direct) {
+            return DynamicArrayBindBinaryGenericLob::setupBindImpl(bn, pos, in_only, xsink);
+        }
+
+        // Own the bytes until OCI has finished all callbacks, including delayed statement execution.
+        bytes.resize(l->size());
+        ConstListIterator it(l);
+        while (it.next()) {
+            QoreValue v = it.getValue();
+            if (v.isNullOrNothing() || !v.get<const BinaryNode>()->size()) {
+                ind_list[it.index()] = -1;
+                continue;
+            }
+            const BinaryNode* b = v.get<const BinaryNode>();
+            bytes[it.index()].assign(static_cast<const char*>(b->getPtr()), b->size());
+        }
+        bn.dtype = SQLT_BIN;
+        if (bn.stmt.bindByPos(bn.bndp, pos, nullptr, width, SQLT_BIN, xsink, nullptr, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
+        return *xsink ? -1 : 0;
+    }
+
+    DLLLOCAL void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) override {
+        if (bytes.empty()) {
+            return DynamicArrayBindBinaryGenericLob::bindCallbackImpl(bindp, iter, bufpp, alenp);
+        }
+        *bufpp = bytes[iter].data();
+        *alenp = bytes[iter].size();
+    }
+
+    DLLLOCAL int resetImpl(ExceptionSink* xsink) override {
+        bytes.clear();
+        return DynamicArrayBindBinaryGenericLob::resetImpl(xsink);
+    }
+
+private:
+    std::vector<std::string> bytes;
 
     DLLLOCAL virtual int getBindData(void*& ptr, size_t& size, const QoreValue& n, const QoreEncoding* enc,
             ExceptionSink* xsink) {
@@ -1061,7 +1237,9 @@ public:
         ind_list[0] = -1;
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(char), SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1087,7 +1265,9 @@ public:
         ind_list[0] = 0;
 
         bn.dtype = SQLT_INT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(int64), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(int64), SQLT_INT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1114,10 +1294,14 @@ public:
 
 #if defined(SQLT_BDOUBLE) && defined(USE_NEW_NUMERIC_TYPES)
         bn.dtype = SQLT_BDOUBLE;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_BDOUBLE, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #else
         bn.dtype = SQLT_FLT;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(double), SQLT_FLT, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 #endif
 
         return 0;
@@ -1147,7 +1331,9 @@ public:
         ind_list[0] = 0;
 
         bn.dtype = SQLT_STR;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, str->size() + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, str->size() + 1, SQLT_STR, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1183,7 +1369,9 @@ public:
             return -1;
 
         bn.dtype = QORE_SQLT_TIMESTAMP;
-        bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC);
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, 0, QORE_SQLT_TIMESTAMP, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
 
         return 0;
     }
@@ -1194,12 +1382,211 @@ public:
     }
 };
 
+class DynamicSingleValueInterval : public AbstractDynamicSingleValue {
+protected:
+    const DateTimeNode* d;
+    OCIInterval* oi = nullptr;
+    ub4 htype = 0;
+
+public:
+    DLLLOCAL DynamicSingleValueInterval(const DateTimeNode* n_d) : d(n_d) {
+    }
+
+    DLLLOCAL virtual ~DynamicSingleValueInterval() {
+        if (oi) {
+            OCIDescriptorFree(oi, htype);
+        }
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        ind_list[0] = 0;
+
+        QoreOracleConnection* conn = (QoreOracleConnection*)bn.stmt.getData();
+        bool is_ym = false;
+        if (QoreOracleConnection::classifyInterval(*d, is_ym, xsink)) {
+            return -1;
+        }
+        htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+        ub2 sqlt = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+
+        if (conn->descriptorAlloc((dvoid**)&oi, htype,
+            "DynamicSingleValueInterval::setupBindImpl() alloc interval descriptor", xsink)) {
+            return -1;
+        }
+
+        if (is_ym) {
+            if (conn->intervalYearMonthConstruct(oi, *d, xsink)) {
+                return -1;
+            }
+        } else {
+            if (conn->intervalDaySecondConstruct(oi, *d, xsink)) {
+                return -1;
+            }
+        }
+
+        bn.dtype = sqlt;
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCIInterval*), sqlt, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)oi;
+        *alenp = 0;
+    }
+};
+
+class DynamicSingleValueNumber : public AbstractDynamicSingleValue {
+protected:
+    const QoreNumberNode* num_node;
+    OCINumber oci_num;
+
+public:
+    DLLLOCAL DynamicSingleValueNumber(const QoreNumberNode* n) : num_node(n) {
+        memset(&oci_num, 0, sizeof(oci_num));
+    }
+
+    DLLLOCAL virtual ~DynamicSingleValueNumber() {
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        ind_list[0] = 0;
+        QoreString tstr;
+        num_node->getStringRepresentation(tstr);
+        if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), oci_num, xsink)) {
+            return -1;
+        }
+        bn.dtype = SQLT_VNU;
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)&oci_num;
+        *alenp = sizeof(OCINumber);
+    }
+};
+
+class DynamicArrayBindNumber : public AbstractDynamicArrayBindData {
+protected:
+    std::vector<OCINumber> vec;
+    std::vector<ub4> len_list;
+
+public:
+    DLLLOCAL DynamicArrayBindNumber(const QoreListNode* n_l) : AbstractDynamicArrayBindData(n_l) {
+    }
+
+    DLLLOCAL virtual ~DynamicArrayBindNumber() {
+    }
+
+    DLLLOCAL virtual int setupBindImpl(OraBindNode& bn, int pos, bool in_only, ExceptionSink* xsink) {
+        vec.assign(l->size(), OCINumber{});
+
+        ConstListIterator li(l);
+        while (li.next()) {
+            QoreValue n = li.getValue();
+            qore_type_t t = n.getType();
+            if (t == NT_NOTHING || t == NT_NULL) {
+                ind_list[li.index()] = -1;
+                continue;
+            }
+            if (t == NT_INT) {
+                QoreString tstr;
+                tstr.sprintf(QLLD, n.getAsBigInt());
+                if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), vec[li.index()], xsink)) {
+                    return -1;
+                }
+            } else if (t == NT_NUMBER) {
+                QoreString tstr;
+                n.get<const QoreNumberNode>()->getStringRepresentation(tstr);
+                if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), vec[li.index()], xsink)) {
+                    return -1;
+                }
+            } else {
+                xsink->raiseException("ARRAY-BIND-ERROR", "found type \"%s\" in list element %zu (starting from 0) "
+                    "expecting numeric type; all list elements must be compatible to effect an array bind",
+                    n.getTypeName(), li.index());
+                return -1;
+            }
+        }
+
+        bn.dtype = SQLT_VNU;
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4* alenp) {
+        *bufpp = (void*)&vec[iter];
+        *alenp = sizeof(OCINumber);
+    }
+
+    DLLLOCAL virtual int setupOutputBindImpl(OraBindNode& bn, int pos, ExceptionSink* xsink) {
+        size_t array_size = bn.stmt.getArraySize();
+        vec.assign(array_size, OCINumber{});
+        len_list.assign(array_size, sizeof(OCINumber));
+        bn.dtype = SQLT_VNU;
+        if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCINumber), SQLT_VNU, xsink, 0, OCI_DATA_AT_EXEC)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    DLLLOCAL virtual void bindPlaceholderCallbackImpl(OCIBind* bindp, ub4 iter, void** bufpp, ub4** alenp) {
+        *bufpp = (void*)&vec[iter];
+        // the length of the execution before was written here
+        len_list[iter] = sizeof(OCINumber);
+        *alenp = &len_list[iter];
+    }
+
+    DLLLOCAL virtual AbstractQoreNode* getOutputValueImpl(ExceptionSink* xsink, OraBindNode& bn, bool destructive) {
+        ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
+        QoreOracleConnection* conn = bn.stmt.getData();
+        int nopt = conn->getNumberOption();
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (ind_list[i] == -1) {
+                rv->push(null(), xsink);
+                continue;
+            }
+            QoreString nstr(bn.stmt.getEncoding());
+            QoreOracleConnection::ociNumberToString(&vec[i], nstr);
+            QoreValue v;
+            switch (nopt) {
+                case OPT_NUM_OPTIMAL:
+                    v = conn->getNumberOptimal(nstr.c_str());
+                    break;
+                case OPT_NUM_STRING:
+                    v = new QoreStringNode(nstr.c_str(), nstr.size(), bn.stmt.getEncoding());
+                    break;
+                default:
+                    assert(nopt == OPT_NUM_NUMERIC);
+                    v = new QoreNumberNode(nstr.c_str());
+                    break;
+            }
+            rv->push(v, xsink);
+        }
+        return rv.release();
+    }
+
+    DLLLOCAL virtual int resetImpl(ExceptionSink* xsink) {
+        vec.clear();
+        len_list.clear();
+        return 0;
+    }
+};
+
 class DynamicSingleValueBinary : public AbstractDynamicSingleValue {
 protected:
     const BinaryNode* b;
     bool lob_allocated;
     OCILobLocator* loc;
     QoreOracleConnection* conn;
+    // the service context of the session that made the temporary LOB
+    const OCISvcCtx* lob_svchp = nullptr;
 
 public:
     DLLLOCAL DynamicSingleValueBinary(const BinaryNode* n_b) : b(n_b), lob_allocated(false), loc(0), conn(0) {
@@ -1209,9 +1596,10 @@ public:
         if (loc) {
             if (lob_allocated) {
                 assert(conn);
-                // temporary LOBs of a lost session were released by the server and cannot be freed
-                if (!conn->isLost()) {
-                    OCILobFreeTemporary(conn->svchp, conn->errhp, loc);
+                // the temporary LOBs of a lost session were released by the server and cannot be freed, also not
+                // on a new session of the connection
+                if (conn->isCurrentSession(lob_svchp)) {
+                    conn->freeTemporaryLob(loc);
                 }
             }
             OCIDescriptorFree(loc, OCI_DTYPE_LOB);
@@ -1231,7 +1619,8 @@ public:
                 return -1;
             }
 
-            // create temporary BLOB
+            // create temporary BLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, loc, OCI_DEFAULT, OCI_DEFAULT,
                 OCI_TEMP_BLOB, FALSE, OCI_DURATION_SESSION),
                 "DynamicSingleValueBinary::setupBindImpl() create temporary BLOB", xsink)) {
@@ -1247,10 +1636,14 @@ public:
             }
 
             bn.dtype = SQLT_BLOB;
-            bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), SQLT_BLOB, xsink, 0, OCI_DATA_AT_EXEC);
+            if (bn.stmt.bindByPos(bn.bndp, pos, 0, sizeof(OCILobLocator*), SQLT_BLOB, xsink, 0, OCI_DATA_AT_EXEC)) {
+                return -1;
+            }
         } else {
             bn.dtype = SQLT_BIN;
-            bn.stmt.bindByPos(bn.bndp, pos, 0, b->size(), SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC);
+            if (bn.stmt.bindByPos(bn.bndp, pos, 0, b->size(), SQLT_BIN, xsink, 0, OCI_DATA_AT_EXEC)) {
+                return -1;
+            }
         }
 
         return 0;
@@ -1295,15 +1688,17 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
 
             case NT_NUMBER: {
                 const QoreNumberNode* n = v.get<const QoreNumberNode>();
-                QoreStringNode* tstr = new QoreStringNode(stmt.getEncoding());
-                n->getStringRepresentation(*tstr);
-                buf.arraybind = new DynamicSingleValueString(tstr, true);
+                buf.arraybind = new DynamicSingleValueNumber(n);
                 break;
             }
 
             case NT_DATE: {
                 const DateTimeNode* d = v.get<const DateTimeNode>();
-                buf.arraybind = new DynamicSingleValueDate(d);
+                if (d->isRelative()) {
+                    buf.arraybind = new DynamicSingleValueInterval(d);
+                } else {
+                    buf.arraybind = new DynamicSingleValueDate(d);
+                }
                 break;
             }
 
@@ -1387,12 +1782,12 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
                 }
 
                 case NT_INT: {
-                    buf.arraybind = new DynamicArrayBindString(l, NT_NUMBER, "number");
+                    buf.arraybind = new DynamicArrayBindNumber(l);
                     break;
                 }
 
                 case NT_NUMBER: {
-                    buf.arraybind = new DynamicArrayBindString(l, NT_NUMBER, "number");
+                    buf.arraybind = new DynamicArrayBindNumber(l);
                     break;
                 }
 
@@ -1402,7 +1797,11 @@ void OraBindNode::bindListValue(ExceptionSink* xsink, int pos, QoreValue v, bool
                 }
 
                 case NT_DATE: {
-                    buf.arraybind = new DynamicArrayBindDate(l);
+                    if (n.get<const DateTimeNode>()->isRelative()) {
+                        buf.arraybind = new DynamicArrayBindInterval(l);
+                    } else {
+                        buf.arraybind = new DynamicArrayBindDate(l);
+                    }
                     break;
                 }
 
@@ -1515,7 +1914,8 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (conn->descriptorAlloc((dvoid**)&strlob, OCI_DTYPE_LOB, "OraBindNode::bindValue() alloc LOB descriptor", xsink))
                 return;
 
-            // create temporary CLOB
+            // create temporary CLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, strlob, OCI_DEFAULT, OCI_DEFAULT, OCI_TEMP_CLOB, FALSE, OCI_DURATION_SESSION),
                                 "OraBindNode::bindValue() create temporary CLOB", xsink))
                 return;
@@ -1540,6 +1940,31 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
 
     if (ntype == NT_DATE) {
         const DateTimeNode* d = v.get<const DateTimeNode>();
+
+        if (d->isRelative()) {
+            bool is_ym = false;
+            if (QoreOracleConnection::classifyInterval(*d, is_ym, xsink)) {
+                return;
+            }
+            ub4 htype = is_ym ? OCI_DTYPE_INTERVAL_YM : OCI_DTYPE_INTERVAL_DS;
+            dtype = is_ym ? SQLT_INTERVAL_YM : SQLT_INTERVAL_DS;
+            buf.oi = nullptr;
+            if (conn->descriptorAlloc((dvoid**)&buf.oi, htype, "OraBindNode::bindValue() alloc interval descriptor",
+                xsink)) {
+                return;
+            }
+            if (is_ym) {
+                if (conn->intervalYearMonthConstruct(buf.oi, *d, xsink)) {
+                    return;
+                }
+            } else {
+                if (conn->intervalDaySecondConstruct(buf.oi, *d, xsink)) {
+                    return;
+                }
+            }
+            stmt.bindByPos(bndp, pos, &buf.oi, sizeof(buf.oi), dtype, xsink, pIndicator);
+            return;
+        }
 
         if (setupDateDescriptor(xsink))
             return;
@@ -1567,7 +1992,8 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             if (conn->descriptorAlloc((dvoid**)&strlob, OCI_DTYPE_LOB, "OraBindNode::bindValue() alloc LOB descriptor", xsink))
                 return;
 
-            // create temporary BLOB
+            // create temporary BLOB; it can be freed only on this session
+            lob_svchp = conn->svchp;
             if (conn->checkerr(OCILobCreateTemporary(conn->svchp, conn->errhp, strlob, OCI_DEFAULT, OCI_DEFAULT, OCI_TEMP_BLOB, FALSE, OCI_DURATION_SESSION),
                                 "OraBindNode::bindValue() create temporary BLOB", xsink))
                 return;
@@ -1627,15 +2053,20 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
 
     if (ntype == NT_NUMBER) {
         const QoreNumberNode* n = v.get<const QoreNumberNode>();
-        // bind as a string value
-        dtype = SQLT_STR;
+        QoreString tstr;
+        n->getStringRepresentation(tstr);
 
-        QoreString* tstr = new QoreString(stmt.getEncoding());
-        n->getStringRepresentation(*tstr);
-        data.save(tstr);
+        buf.ptr = malloc(sizeof(OCINumber));
+        if (!buf.ptr) {
+            xsink->outOfMemory();
+            return;
+        }
+        dtype = SQLT_VNU;
+        if (QoreOracleConnection::stringToOciNumber(tstr.c_str(), *(OCINumber*)buf.ptr, xsink)) {
+            return;
+        }
 
-        //printd(5, "binding number '%s'\n", buf.ptr);
-        stmt.bindByPos(bndp, pos, (char* )tstr->c_str(), tstr->strlen() + 1, SQLT_STR, xsink, pIndicator);
+        stmt.bindByPos(bndp, pos, buf.ptr, sizeof(OCINumber), SQLT_VNU, xsink, pIndicator);
         return;
     }
 
@@ -1673,11 +2104,14 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             //printd(5, "binding hash as an oracle object\n");
             subdtype = SQLT_NTY_OBJECT;
             dtype = SQLT_NTY;
-            buf.oraObj = objBindQore(conn, h, xsink);
+            setObject(objBindQore(conn, h, xsink));
             if (*xsink || !buf.oraObj)
                 return;
 
-            stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator);
+            // a bind that finds the connection lost can end with the object freed or the node deleted
+            if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator)) {
+                return;
+            }
 
             // TODO/FIXME: Indicator variables would allow to handle IN/OUT parameters too
             conn->checkerr(OCIBindObject(bndp, conn->errhp, buf.oraObj->typinf->tdo, (void**)&buf.oraObj->handle, 0,
@@ -1688,11 +2122,14 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
             //printd(5, "binding list as an oracle collection\n");
             subdtype = SQLT_NTY_COLLECTION;
             dtype = SQLT_NTY;
-            buf.oraColl = collBindQore(conn, h, xsink);
+            setColl(collBindQore(conn, h, xsink));
             if (*xsink || !buf.oraColl)
                 return;
 
-            stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator);
+            // a bind that finds the connection lost can end with the object freed or the node deleted
+            if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, pIndicator)) {
+                return;
+            }
 
             // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections. It crashes with values
             // now.
@@ -1711,6 +2148,64 @@ void OraBindNode::bindValue(ExceptionSink* xsink, int pos, QoreValue v_arg, bool
     xsink->raiseException("ORACLE-BIND-VALUE-ERROR", "type '%s' is not supported for SQL binding", v.getTypeName());
 }
 
+void OraBindNode::bindBinaryPlaceholder(int pos, ExceptionSink* xsink) {
+    QoreOracleConnection* conn = stmt.getData();
+
+    dtype = SQLT_LVB;
+    buf.ptr = nullptr;
+
+    // the input value, if any: the bytes of a binary value or of a string (not converted)
+    const void* ptr = nullptr;
+    size_t len = 0;
+    QoreStringValueHelper str(value.isNullOrNothing() || value.getType() == NT_BINARY ? QoreValue() : value);
+    if (!value.isNullOrNothing()) {
+        if (value.getType() == NT_BINARY) {
+            const BinaryNode* bin = value.get<const BinaryNode>();
+            ptr = bin->getPtr();
+            len = bin->size();
+        } else {
+            ptr = str->c_str();
+            len = str->size();
+        }
+    }
+
+    // the buffer has room for the input value and for an output value of the default size; its 4-byte length is
+    // part of the size named to the client
+    size_t size = (len > ORA_RAW_SIZE ? len : ORA_RAW_SIZE) + sizeof(ub4);
+    if (size > 0x7fffffff) {
+        xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is too big to bind as a "
+            "long binary value, maximum size is %d bytes", len, (int)(0x7fffffff - sizeof(ub4)));
+        return;
+    }
+    data.ph_maxsize = (int)size;
+
+    if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, (ub4)size, (OCIRaw**)&buf.ptr),
+        "OraBindNode::bindBinaryPlaceholder() allocate binary buffer", xsink)) {
+        return;
+    }
+    if (len && conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)ptr, (ub4)len,
+        (OCIRaw**)&buf.ptr), "OraBindNode::bindBinaryPlaceholder() assign binary value", xsink)) {
+        return;
+    }
+    // the size named to the client is the size that is allocated
+    ub4 alloc = 0;
+    if (conn->checkerr(OCIRawAllocSize(*conn->env, conn->errhp, (const OCIRaw*)buf.ptr, &alloc),
+        "OraBindNode::bindBinaryPlaceholder() get binary buffer size", xsink)) {
+        return;
+    }
+    if (alloc < size) {
+        xsink->raiseException("BIND-ERROR", "position %d: the buffer for the binary placeholder has %u bytes, but %zu "
+            "bytes are needed", pos, (unsigned)alloc, size);
+        return;
+    }
+    // no input value: NULL
+    if (!len) {
+        ind = -1;
+    }
+
+    stmt.bindByPos(bndp, pos, buf.ptr, (sb4)(alloc > 0x7fffffff ? 0x7fffffff : alloc), SQLT_LVB, xsink, &ind);
+}
+
 void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
     QoreOracleConnection* conn = stmt.getData();
 
@@ -1724,9 +2219,9 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (data.isType("string"))
             buf.arraybind = new DynamicArrayBindString(0);
         else if (data.isType("integer"))
-            buf.arraybind = new DynamicArrayBindString(0, NT_NUMBER, "number");
+            buf.arraybind = new DynamicArrayBindNumber(0);
         else if (data.isType("number"))
-            buf.arraybind = new DynamicArrayBindString(0, NT_NUMBER, "number");
+            buf.arraybind = new DynamicArrayBindNumber(0);
         // not yet implemented
         /*
         else if (data.isType("date"))
@@ -1798,61 +2293,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (bindDate(pos, xsink))
             return;
     } else if (data.isType("binary")) {
-        dtype = SQLT_LVB;
-        buf.ptr = 0;
-
-        if (value) {
-            if (value.getType() == NT_BINARY) {
-                const BinaryNode* bin = value.get<const BinaryNode>();
-                // if too big, raise an exception (not likely to happen)
-                if (bin->size() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                        "too big to bind as a long binary value, maximum size is %d bytes", bin->size(), 0x7fffffff);
-                    return;
-                }
-                size_t size = bin->size() + sizeof(int);
-                if (ORA_RAW_SIZE > size)
-                    size = ORA_RAW_SIZE;
-
-                data.ph_maxsize = size;
-
-                if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)bin->getPtr(), bin->size(),
-                    (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value", xsink)) {
-                    return;
-                }
-            } else {
-                QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
-                if (*xsink)
-                    return;
-                // if too big, raise an exception (not likely to happen)
-                if (str->strlen() > 0x7fffffff) {
-                    xsink->raiseException("BIND-ERROR", "value passed for binding is %zu bytes long, which is "
-                        "too big to bind as a long binary value, maximum size is %d bytes", str->strlen(),
-                        0x7fffffff);
-                    return;
-                }
-                size_t size = str->strlen() + sizeof(int);
-                if (ORA_RAW_SIZE > size)
-                    size = ORA_RAW_SIZE;
-
-                data.ph_maxsize = size;
-
-                if (conn->checkerr(OCIRawAssignBytes(*conn->env, conn->errhp, (const ub1*)str->c_str(), str->strlen(),
-                    (OCIRaw**)&buf.ptr), "OraBindNode::bindPlaceholder() bind binary value from string", xsink)) {
-                    return;
-                }
-            }
-        } else {
-            data.ph_maxsize = ORA_RAW_SIZE;
-            buf.ptr = 0;
-
-            if (conn->checkerr(OCIRawResize(*conn->env, conn->errhp, ORA_RAW_SIZE, (OCIRaw**)&buf.ptr),
-                "OraBindNode::bindPlaceholder() setup binary placeholder", xsink)) {
-                return;
-            }
-        }
-
-        stmt.bindByPos(bndp, pos, buf.ptr, ORA_RAW_SIZE, SQLT_LVB, xsink, &ind);
+        bindBinaryPlaceholder(pos, xsink);
     } else if (data.isType("clob")) {
         dtype = SQLT_CLOB;
         buf.ptr = NULL;
@@ -1894,48 +2335,57 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         stmt.bindByPos(bndp, pos, &buf.f8, sizeof(double), SQLT_FLT, xsink, &ind);
 #endif
     } else if (data.isType("number")) {
-        dtype = SQLT_NUM;
-        buf.ptr = 0;
+        buf.ptr = malloc(sizeof(OCINumber));
+        if (!buf.ptr) {
+            xsink->outOfMemory();
+            return;
+        }
+        dtype = SQLT_VNU;
+        memset(buf.ptr, 0, sizeof(OCINumber));
 
-        size_t size;
         if (value) {
             QoreStringValueHelper str(value, stmt.getEncoding(), xsink);
-            if (*xsink)
+            if (*xsink) {
                 return;
-
-            size = str->strlen();
-            if (size < 100)
-                size = 100;
-            buf.ptr = malloc(sizeof(char) * (size + 1));
-            strcpy((char*)buf.ptr, str->c_str());
-        } else {
-            size = 100;
-            buf.ptr = malloc(sizeof(char) * (size + 1));
-            ((char*)buf.ptr)[0] = '\0';
+            }
+            if (QoreOracleConnection::stringToOciNumber(str->c_str(), *(OCINumber*)buf.ptr, xsink)) {
+                return;
+            }
         }
 
-        // we actually bind as a string
-        stmt.bindByPos(bndp, pos, buf.ptr, size, SQLT_STR, xsink, &ind);
+        stmt.bindByPos(bndp, pos, buf.ptr, sizeof(OCINumber), SQLT_VNU, xsink, &ind);
     } else if (data.isType("hash")) {
         dtype = SQLT_RSET;
 
-        // allocate statement handle for result list
-        if (conn->handleAlloc(&buf.ptr, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
+        // allocate statement handle for result list; the handle is taken only after a good allocation, and a
+        // failed allocation or bind can find the connection lost, which can delete the node: nothing of the node
+        // is touched after an error
+        buf.ptr = nullptr;
+        void* rset = nullptr;
+        if (conn->handleAlloc(&rset, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
             xsink)) {
-            buf.ptr = nullptr;
-        } else {
-            stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind);
+            return;
+        }
+        buf.ptr = rset;
+        if (stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind)) {
+            return;
         }
     } else if (data.isType("resultset")) {
         dtype = SQLT_RSET;
 
-        // allocate statement handle for result list
-        if (conn->handleAlloc(&buf.ptr, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
+        // allocate statement handle for result list; the handle is taken only after a good allocation, and a
+        // failed allocation or bind can find the connection lost, which can delete the node: nothing of the node
+        // is touched after an error
+        buf.ptr = nullptr;
+        void* rset = nullptr;
+        if (conn->handleAlloc(&rset, OCI_HTYPE_STMT, "OraBindNode::bindPlaceHolder() allocate statement handle",
             xsink)) {
-            buf.ptr = nullptr;
-        } else {
-            stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind);
-            alt_output = true;
+            return;
+        }
+        buf.ptr = rset;
+        alt_output = true;
+        if (stmt.bindByPos(bndp, pos, &buf.ptr, 0, SQLT_RSET, xsink, &ind)) {
+            return;
         }
     } else if (data.isType(ORACLE_OBJECT)) {
         subdtype = SQLT_NTY_OBJECT;
@@ -1947,13 +2397,13 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         switch (value.getType()) {
             case NT_STRING: {
                 QoreStringValueHelper str(value);
-                buf.oraObj = objPlaceholderQore(conn, str->c_str(), xsink); // IN
+                setObject(objPlaceholderQore(conn, str->c_str(), xsink)); // IN
                 break;
             }
             case NT_HASH: {
                 const QoreHashNode* h = value.get<QoreHashNode>();
                 if (h->existsKey("^values^"))
-                    buf.oraObj = objBindQore(conn, h, xsink); // IN/OUT
+                    setObject(objBindQore(conn, h, xsink)); // IN/OUT
                 else
                     xsink->raiseException("BIND-ERROR", "Unable to bind hash as Object without key '^values^'");
                 break;
@@ -1965,7 +2415,10 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (*xsink)
             return;
 
-        stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind);
+        // a bind that finds the connection lost can end with the object freed or the node deleted
+        if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind)) {
+            return;
+        }
 
         // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections OUT. Using it overrides all
         // values.
@@ -1984,13 +2437,13 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         switch (value.getType()) {
             case NT_STRING: {
                 QoreStringValueHelper str(value);
-                buf.oraColl = collPlaceholderQore(conn, str->c_str(), xsink); // IN
+                setColl(collPlaceholderQore(conn, str->c_str(), xsink)); // IN
                 break;
             }
             case NT_HASH: {
                 const QoreHashNode* h = value.get<QoreHashNode>();
                 if (h->existsKey("^values^"))
-                    buf.oraColl = collBindQore(conn, h, xsink); // IN/OUT
+                    setColl(collBindQore(conn, h, xsink)); // IN/OUT
                 else
                     xsink->raiseException("BIND-ERROR", "Unable to bind hash as Collection without key "
                         "'^values^'");
@@ -2004,7 +2457,10 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         if (*xsink)
             return;
 
-        stmt.bindByPos(bndp, pos,  0, 0, SQLT_NTY, xsink, &ind);
+        // a bind that finds the connection lost can end with the object freed or the node deleted
+        if (stmt.bindByPos(bndp, pos, 0, 0, SQLT_NTY, xsink, &ind)) {
+            return;
+        }
 
         // TODO/FIXME: examine "Indicator Variables for Named Data Types" for collections OUT. Using it overrides all
         // values.
@@ -2020,6 +2476,15 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
 }
 
 void OraBindNode::resetValue(ExceptionSink* xsink) {
+    if (array) {
+        data.resetBind();
+        delete buf.arraybind;
+        buf.arraybind = nullptr;
+        array = false;
+        dtype = 0;
+        return;
+    }
+
     if (!dtype) {
         assert(data.tmp_type == OBT_NONE);
         return;
@@ -2027,23 +2492,16 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
 
     data.resetBind();
 
-    if (array) {
-        delete buf.arraybind;
-        array = false;
-        return;
-    }
-
     if (strlob) {
         if (lob_allocated) {
             QoreOracleConnection* conn = stmt.getData();
-            // temporary LOBs of a lost session were released by the server when the session ended and cannot be
-            // freed
-            if (!conn->isLost()) {
-                //printd(5, "deallocating temporary clob\n");
-                conn->checkerr(OCILobFreeTemporary(conn->svchp, conn->errhp, strlob), "OraBindNode::resetValue() "
-                    "free temporary LOB", xsink);
+            // the temporary LOBs of a lost session were released by the server when the session ended and cannot be
+            // freed, also not on a new session of the connection
+            if (conn->isCurrentSession(lob_svchp)) {
+                conn->freeTemporaryLob(strlob);
             }
             lob_allocated = false;
+            lob_svchp = nullptr;
         }
         //printd(5, "freeing lob descriptor\n");
         OCIDescriptorFree(strlob, OCI_DTYPE_LOB);
@@ -2057,6 +2515,21 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
             OCIDescriptorFree(buf.odt, QORE_DTYPE_TIMESTAMP);
             buf.odt = nullptr;
         }
+    } else if (dtype == SQLT_INTERVAL_DS) {
+        if (buf.oi) {
+            OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_DS);
+            buf.oi = nullptr;
+        }
+    } else if (dtype == SQLT_INTERVAL_YM) {
+        if (buf.oi) {
+            OCIDescriptorFree(buf.oi, OCI_DTYPE_INTERVAL_YM);
+            buf.oi = nullptr;
+        }
+    } else if (dtype == SQLT_VNU) {
+        if (buf.ptr) {
+            free(buf.ptr);
+            buf.ptr = nullptr;
+        }
     }
 
     dtype = 0;
@@ -2064,18 +2537,56 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
 
 QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
     //printd(5, "AbstractQoreNode* OraBindNode::getValue() %d\n", indicator);
+    // a value that is read again is the value read first (the statement handle of a result set is taken by the
+    // first read)
+    if (output_read) {
+        if (output_failed) {
+            xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "placeholder '%s': reading its output value failed; it "
+                "can be read again after the next execution", data.getName());
+            return QoreValue();
+        }
+        // the statement of a "resultset" placeholder is not kept (output is empty; a NULL cursor is kept as NULL)
+        if (!array && dtype == SQLT_RSET && alt_output && output.isNothing()) {
+            xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "placeholder '%s': the result set was already taken; it "
+                "can be read again after the next execution", data.getName());
+            return QoreValue();
+        }
+        return output.refSelf();
+    }
+
+    // the marks are set before the read: a read that finds the connection lost can end with the nodes of the
+    // statement deleted, so that the node is not touched after an error
+    output_read = true;
+    output_failed = true;
+    ValueHolder rv(xsink);
     if (array) {
-        return buf.arraybind->getOutputValue(xsink, *this, true);
+        rv = buf.arraybind->getOutputValue(xsink, *this, true);
+    } else if (indicator != 0) {
+        rv = null();
+    } else {
+        // the value is copied: the buffers stay bound for the next execution
+        rv = OraColumnValue::getValue(xsink, horizontal, false);
     }
-
-    if (indicator != 0) {
-        return null();
+    if (*xsink) {
+        return QoreValue();
     }
+    output_failed = false;
 
-    return OraColumnValue::getValue(xsink, horizontal, true);
+    // the statement of a "resultset" placeholder belongs to the caller
+    if (!(!array && dtype == SQLT_RSET && alt_output && rv->getType() == NT_OBJECT)) {
+        output = rv->refSelf();
+    }
+    return rv.release();
 }
 
 int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oci_flags) {
+    // a statement whose handle was freed with a lost connection is prepared and bound again on the new session
+    // first, so that the call has the commit kind of the prepared statement; a statement whose last bind failed is
+    // refused in executeIntern()
+    if (!bindFailed() && freedByLostConnection() && rebindAbortedConnection(xsink)) {
+        return -1;
+    }
+
     // the state is on the stack, as an error can reset the statement and delete the connection
     OracleCommitCall call((oci_flags & OCI_DESCRIBE_ONLY) ? OracleCommitKind::None : commit_kind);
     int rc = executeIntern(xsink, who, oci_flags, call);
@@ -2088,6 +2599,29 @@ int QorePreparedStatement::execute(ExceptionSink* xsink, const char* who, int oc
 int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, int oci_flags,
         OracleCommitCall& call) {
     assert(conn.svchp);
+
+    if (bindFailed()) {
+        xsink->raiseException("BIND-ERROR", "%s: the last bind of the statement failed; it is not executed until it "
+            "is bound again", who);
+        return -1;
+    }
+
+    // the output values of the execution before are released; a result set placeholder whose statement handle was
+    // taken gets a new one
+    output_ready = false;
+    {
+        int pos = 1;
+        for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i, ++pos) {
+            (*i)->clearOutput(xsink);
+            if (!*xsink && (*i)->needsHandle()) {
+                (*i)->bind(pos, xsink);
+            }
+            if (*xsink) {
+                placeholders_bind_failed = true;
+                return -1;
+            }
+        }
+    }
 
     // Check for interrupt before query execution
     if (qore_check_cancel(xsink)) {
@@ -2175,6 +2709,9 @@ int QorePreparedStatement::executeIntern(ExceptionSink* xsink, const char* who, 
         return -1;
     }
 
+    if (!(oci_flags & OCI_DESCRIBE_ONLY)) {
+        output_ready = true;
+    }
     return 0;
 }
 
@@ -2189,6 +2726,7 @@ int QorePreparedStatement::execDescribe(ExceptionSink* xsink) {
 
 void QorePreparedStatement::clear(ExceptionSink* xsink) {
     //printd(5, "QorePreparedStatement::clear() this: %p\n", this);
+    output_ready = false;
 
     QoreOracleStatement::reset(xsink);
 
@@ -2208,6 +2746,7 @@ void QorePreparedStatement::clear(ExceptionSink* xsink) {
 }
 
 void QorePreparedStatement::reset(ExceptionSink* xsink) {
+    output_ready = false;
     QoreOracleStatement::reset(xsink);
 
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
@@ -2288,13 +2827,20 @@ int QorePreparedStatement::prepare(const QoreString& sql, const QoreListNode* ar
     if (QoreOracleStatement::prepare(*str, xsink))
         return -1;
 
-    if (!node_list.empty() && bindOracle(xsink))
+    // a statement whose last bind failed is not bound when it is prepared again on a new session (it would fail
+    // again, and so the new connection for the other statements); it is not executed until it is bound again
+    if (!node_list.empty() && !bindFailed() && bindOracle(xsink)) {
         return -1;
+    }
 
     return 0;
 }
 
 int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
+    // prepared again on the new session, which binds the nodes
+    if (freedByLostConnection()) {
+        return rebindAbortedConnection(xsink);
+    }
     // reset array_size before new bind. setArraySize uses the 1st value posted as main size
     if (array_size)
         array_size = 0;
@@ -2308,10 +2854,12 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
             // issue #2154: do not allow array binds with select statements
             if (is_select) {
                 xsink->raiseException("BIND-ERROR", "cannot perform an array bind with a select statement");
+                values_bind_failed = true;
                 return -1;
             }
             const QoreListNode* l = w->value.get<const QoreListNode>();
             if (setArraySize(i + 1, l->size(), xsink)) {
+                values_bind_failed = true;
                 return -1;
             }
         }
@@ -2319,9 +2867,14 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
 
     int pos = 1;
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
+        // the kind is taken before the bind: a bind that finds the connection lost can end with the nodes of the
+        // statement deleted, so that neither the node nor the list is touched after an error
+        const bool is_value = (*i)->isValue();
         (*i)->bind(pos, xsink);
 
         if (*xsink) {
+            // the statement is not executed until a node of this kind is bound again
+            (is_value ? values_bind_failed : placeholders_bind_failed) = true;
             return -1;
         }
 
@@ -2333,6 +2886,10 @@ int QorePreparedStatement::bindOracle(ExceptionSink* xsink) {
 }
 
 int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
+    // the statement is not executed until all nodes are set and bound
+    values_bind_failed = true;
+    placeholders_bind_failed = true;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
 
@@ -2344,6 +2901,9 @@ int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) 
         }
     }
 
+    // all nodes are set; bindOracle() marks the kind of a node that cannot be bound
+    values_bind_failed = false;
+    placeholders_bind_failed = false;
     if (bindOracle(xsink)) {
         return -1;
     }
@@ -2352,6 +2912,9 @@ int QorePreparedStatement::bind(const QoreListNode* args, ExceptionSink* xsink) 
 }
 
 int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
+    // the statement is not executed until all nodes of this kind are set and bound
+    placeholders_bind_failed = true;
     unsigned arg_offset = 0;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
@@ -2365,6 +2928,8 @@ int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionS
             return -1;
     }
 
+    // all nodes of this kind are set; bindOracle() marks the kind of a node that cannot be bound
+    placeholders_bind_failed = false;
     if (bindOracle(xsink))
         return -1;
 
@@ -2372,6 +2937,9 @@ int QorePreparedStatement::bindPlaceholders(const QoreListNode* args, ExceptionS
 }
 
 int QorePreparedStatement::bindValues(const QoreListNode* args, ExceptionSink* xsink) {
+    output_ready = false;
+    // the statement is not executed until all nodes of this kind are set and bound
+    values_bind_failed = true;
     unsigned arg_offset = 0;
     for (unsigned i = 0, end = node_list.size(); i < end; ++i) {
         OraBindNode* w = node_list[i];
@@ -2385,6 +2953,8 @@ int QorePreparedStatement::bindValues(const QoreListNode* args, ExceptionSink* x
             return -1;
     }
 
+    // all nodes of this kind are set; bindOracle() marks the kind of a node that cannot be bound
+    values_bind_failed = false;
     if (bindOracle(xsink))
         return -1;
 
@@ -2531,13 +3101,28 @@ void QorePreparedStatement::parseQuery(const QoreListNode* args, ExceptionSink* 
 }
 
 QoreHashNode* QorePreparedStatement::getOutputHash(bool rows, ExceptionSink* xsink) {
+    if (!output_ready) {
+        xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "output values can be read only after a successful "
+            "execution since the last bind");
+        return nullptr;
+    }
+
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
 
     for (node_list_t::iterator i = node_list.begin(), e = node_list.end(); i != e; ++i) {
         //printd(5, "QorePreparedStatement::getOutputHash() this: %p i: %p '%s' (%s) dtype: %d\n", this, *i,
         //  (*i)->data.getName(), (*i)->data.ph_type, (*i)->dtype);
-        if ((*i)->isPlaceholder())
-            h->setKeyValue((*i)->data.getName(), (*i)->getValue(rows, xsink), xsink);
+        if ((*i)->isPlaceholder()) {
+            // the value is read before the name: neither the node nor the list is touched after an error
+            ValueHolder v((*i)->getValue(rows, xsink), xsink);
+            if (*xsink) {
+                return nullptr;
+            }
+            h->setKeyValue((*i)->data.getName(), v.release(), xsink);
+            if (*xsink) {
+                return nullptr;
+            }
+        }
     }
 
     return *xsink ? nullptr : h.release();
@@ -2678,6 +3263,11 @@ QoreColumnarResult* QorePreparedStatement::execWithPrologueColumnar(ExceptionSin
 #endif
 
 int QorePreparedStatement::affectedRows(ExceptionSink* xsink) {
+    if (!stmthp) {
+        xsink->raiseException("DBI:ORACLE:OUTPUT-ERROR", "the number of affected rows can be read only after a "
+            "successful execution in the session of the connection");
+        return -1;
+    }
     int rc = 0;
     getData()->checkerr(OCIAttrGet(stmthp, OCI_HTYPE_STMT, &rc, 0, OCI_ATTR_ROW_COUNT, getData()->errhp),
         "QorePreparedStatement::affectedRows()", xsink);

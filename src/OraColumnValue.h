@@ -108,6 +108,8 @@ struct OraColumnValue {
     sb2 ind = 0;          // indicator value
     bool array = false;
     bool alt_output = false;
+    //! the session generation of the type description of the object or collection held (see setObject())
+    unsigned obj_generation = 0;
 
     DLLLOCAL OraColumnValue(QoreOracleStatement& n_stmt, ub2 n_dtype = 0, int n_subdtype = SQLT_NTY_NONE) : stmt(n_stmt), dtype(n_dtype), subdtype(n_subdtype) {
         //printd(5, "OraColumnValue::OraColumnValue() this: %p\n", this);
@@ -116,6 +118,10 @@ struct OraColumnValue {
     DLLLOCAL void del(ExceptionSink* xsink);
     DLLLOCAL QoreStringNode* doReturnString(bool destructive);
     DLLLOCAL void freeObject(ExceptionSink* xsink);
+    //! holds an object, which is counted on the connection until it is freed with freeObject()
+    DLLLOCAL void setObject(OCI_Object* obj);
+    //! holds a collection, which is counted on the connection until it is freed with freeObject()
+    DLLLOCAL void setColl(OCI_Coll* coll);
     DLLLOCAL QoreValue getValue(ExceptionSink* xsink, bool horizontal, bool destructive = false);
 };
 

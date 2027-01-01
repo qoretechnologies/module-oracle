@@ -49,6 +49,28 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
         error_description : <NULL>;
     @endcode
 
+    @section ora_failed_bind A Failed Bind
+
+    If binding the values of a prepared statement fails (ex: with \c SQLStatement::bind(),
+    \c SQLStatement::bindValues(), \c SQLStatement::bindPlaceholders(), or \c SQLStatement::exec() with arguments),
+    the statement is not executed until it is bound again: executing it raises a \c BIND-ERROR exception, as the
+    failed bind can have replaced some of its values.  Values and placeholders are bound again separately: the kind
+    whose bind failed has to be bound again (\c SQLStatement::bind() binds both).
+
+    @section ora_output_values Output Values
+
+    The output values of a prepared statement (\c SQLStatement::getOutput() and \c SQLStatement::getOutputRows())
+    can be read only after a successful execution since the last bind; otherwise a \c DBI:ORACLE:OUTPUT-ERROR
+    exception is raised.  They can be read more than once: each read after an execution gives the same values,
+    including the same result set data of a \c "hash" placeholder, except the result set of a \c "resultset"
+    placeholder, which is given to the first read only (as an \c SQLStatement object that belongs to the caller); a
+    further read raises a \c DBI:ORACLE:OUTPUT-ERROR exception until the next execution, as does a further read of a
+    placeholder whose output value could not be read.  When a read fails at a placeholder, the result sets that the read
+    took before it count as taken.
+
+    An in/out placeholder that is executed again without a new bind sends the output value of the execution before as
+    its input value (ex: \c NULL, if the execution before gave it no value).
+
     @section timezone Time Zone Support
 
     The driver now sets the server's time zone rules when the connection is established; this is taken from the

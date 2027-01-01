@@ -275,6 +275,7 @@ struct OCI_Connection
     OCIEnv           *env;          /* OCI environment handle */
     OCISession       *ses;          /* OCI session handle */
     OCISvcCtx        *cxt;          /* OCI context handle */
+    boolean           session_lost; /* the session of cxt is lost (its temporary LOBs cannot be freed) */
     boolean           autocom;      /* auto commit mode */
     unsigned int      nb_files;     /* number of OCI_File opened by the connection */
     boolean           alloc_handles;/* do new need to allocate OCI handles ? */
@@ -484,6 +485,7 @@ struct OCI_Lob
     OCILobLocator   *handle;        /* OCI handle */
     ub4              hstate;        /* object variable state */
     OCI_Connection  *con;           /* pointer to connection object */
+    OCISvcCtx       *cxt;           /* context of the session that made the temporary lob */
     ub4              type;          /* type of lob */
     big_uint         offset;        /* current offset for R/W */
 };

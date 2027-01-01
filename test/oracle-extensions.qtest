@@ -1,0 +1,358 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires oracle
+%requires OracleExtensions
+%requires reflection
+%try-module sqlite3
+%define NoSqlite3
+%endtry
+
+%exec-class OracleExtensionsTest
+
+class OracleExtensionsTest inherits QUnit::Test {
+    private {
+        *string connstr;
+    }
+
+    public {
+        const MyOpts = Opts + {
+            "connstr": "c,conn=s",
+        };
+    }
+
+    constructor() : Test("OracleExtensionsTest", "1.0", \ARGV, MyOpts) {
+        connstr = m_options.connstr ?? ENV.QORE_DB_CONNSTR_ORACLE;
+        addTestCase("abstract and concrete AbstractDatasource coverage", \abstractCoverageTest());
+        addTestCase("doc constructor examples parse", \docExamplesParseTest());
+        addTestCase("offline OracleDatasource construction and forwarding", \offlineDatasourceTest());
+        addTestCase("offline OracleDatasourcePool construction and forwarding", \offlineDatasourcePoolTest());
+        addTestCase("live OracleDatasource typed, columnar, and forwarded methods", \liveDatasourceTest());
+        addTestCase("live OracleDatasourcePool typed, columnar, and forwarded methods", \liveDatasourcePoolTest());
+        set_return_value(main());
+    }
+
+    private abstractCoverageTest() {
+        Class base_cls = Class::forName("Qore::SQL::AbstractDatasource");
+        Class ext_base = Class::forName("OracleExtensions::OracleDatasourceBase");
+        Class ds_cls = Class::forName("OracleExtensions::OracleDatasource");
+        Class pool_cls = Class::forName("OracleExtensions::OracleDatasourcePool");
+
+        assertFalse(ds_cls.isAbstract(), "OracleDatasource must be concrete");
+        assertFalse(pool_cls.isAbstract(), "OracleDatasourcePool must be concrete");
+
+        list<string> abstract_methods = ();
+        list<string> concrete_methods = ();
+        foreach AbstractMethod m in (base_cls.getNormalMethods()) {
+            string name = m.getName();
+            bool has_abstract = False;
+            foreach AbstractMethodVariant v in (m.getVariants()) {
+                if (v.isAbstract()) {
+                    has_abstract = True;
+                    break;
+                }
+            }
+            if (has_abstract) {
+                abstract_methods += name;
+            } else {
+                concrete_methods += name;
+            }
+
+            AbstractMethod impl = ext_base.getNormalMethod(name);
+            assertEq("OracleDatasourceBase", impl.getClass().getName(),
+                sprintf("OracleDatasourceBase must implement/forward AbstractDatasource::%s()", name));
+        }
+
+        assertTrue(abstract_methods.size() >= 25,
+            sprintf("expected >= 25 abstract methods on AbstractDatasource, got %d", abstract_methods.size()));
+        assertTrue(inlist("selectTyped", abstract_methods));
+        assertTrue(inlist("vselectTyped", abstract_methods));
+        assertTrue(inlist("selectRowsTyped", abstract_methods));
+        assertTrue(inlist("vselectRowsTyped", abstract_methods));
+        assertTrue(inlist("beginTransaction", abstract_methods));
+        assertTrue(inlist("vselectRow", abstract_methods));
+
+        assertTrue(concrete_methods.size() >= 20,
+            sprintf("expected >= 20 concrete methods on AbstractDatasource, got %d", concrete_methods.size()));
+        assertTrue(inlist("selectColumnar", concrete_methods));
+        assertTrue(inlist("vselectColumnar", concrete_methods));
+        assertTrue(inlist("bulkLoadBegin", concrete_methods));
+        assertTrue(inlist("currentThreadTransactionId", concrete_methods));
+        assertTrue(inlist("getCapabilities", concrete_methods));
+        assertTrue(inlist("setMutationObserver", concrete_methods));
+    }
+
+    private docExamplesParseTest() {
+        # Both documentation constructor patterns must parse cleanly under %modern
+        Program p1(PO_NEW_STYLE);
+        p1.parse("%requires OracleExtensions\n"
+            "sub check_ds() {\n"
+            "    OracleExtensions::OracleDatasource ds(\"oracle\", \"user\", \"pass\", \"db\");\n"
+            "    OracleExtensions::OracleApplicationInfo audit(\"my client\", \"my module\", \"a action\");\n"
+            "    auto r1 = ds.select(audit, \"select 1 from dual where 1 = %v\", 1);\n"
+            "    auto r2 = ds.select(\"select 1 from dual where 1 = %v\", 1);\n"
+            "    delete r1; delete r2;\n"
+            "}\n", "doc-example-ds");
+        assertTrue(p1.existsFunction("check_ds"), "OracleDatasource doc constructor example must parse");
+
+        Program p2(PO_NEW_STYLE);
+        p2.parse("%requires OracleExtensions\n"
+            "sub check_pool() {\n"
+            "    OracleExtensions::OracleDatasourcePool dp(\"oracle\", \"user\", \"pass\", \"db\");\n"
+            "    auto r = dp.selectTyped(\"select 1 from dual\");\n"
+            "    delete r;\n"
+            "}\n", "doc-example-pool");
+        assertTrue(p2.existsFunction("check_pool"), "OracleDatasourcePool doc constructor example must parse");
+    }
+
+    private offlineDatasourceTest() {
+        Datasource ds("oracle:u/p@db");
+        ds.setConnectionName("test-ora-conn");
+        OracleDatasource ods(ds);
+
+        assertEq("oracle", ods.getDriverName());
+        assertEq("u", ods.getUserName());
+        assertEq("db", ods.getDBName());
+        assertEq("test-ora-conn", ods.getConnectionName());
+        assertEq(ds.getMaskedDescription(), ods.getMaskedDescription());
+        assertEq(ds.getCapabilities(), ods.getCapabilities());
+        assertTrue(ods.getCapabilities() != 0);
+        assertEq(ds.getOptionHash(), ods.getOptionHash());
+        # Reaches wrapped Datasource (DATASOURCE-ERROR when closed), not AbstractDatasource (DBI-OPTION-ERROR)
+        assertThrows("DATASOURCE-ERROR", \ods.getOption(), "optimal-numbers");
+        assertFalse(ods.inTransaction());
+        assertFalse(ods.currentThreadInTransaction());
+        assertEq(0, ods.currentThreadTransactionId());
+
+        # Mutation observer & declaration forwarding (reaches wrapped Datasource, not AbstractDatasource stub)
+        assertFalse(ods.hasMutationObserver());
+        ods.setMutationObserver(*hash<SqlMutationDecisionInfo> sub (hash<SqlMutationEventInfo> ev) {
+            return NOTHING;
+        });
+        assertTrue(ods.hasMutationObserver());
+        assertTrue(ds.hasMutationObserver());
+        ods.clearMutationObserver();
+        assertFalse(ods.hasMutationObserver());
+        assertFalse(ds.hasMutationObserver());
+
+        hash<SqlMutationInfo> decl = <SqlMutationInfo>{
+            "op_id": "test-op-1",
+            "path_id": "test-path",
+            "op_code": 1,
+            "effect": 1,
+        };
+        ods.pushMutationDeclaration(decl);
+        assertEq("test-op-1", ods.getMutationDeclaration().op_id);
+        assertEq("test-op-1", ds.getMutationDeclaration().op_id);
+        ods.popMutationDeclaration();
+        assertNothing(ods.getMutationDeclaration());
+
+        # Statement and datasource factory forwarding
+        AbstractSQLStatement stmt = ods.getSQLStatement();
+        assertTrue(stmt instanceof AbstractSQLStatement);
+        AbstractDatasource cloned = ods.newDatasource();
+        assertTrue(cloned instanceof Datasource);
+        assertEq("oracle", cloned.getDriverName());
+
+        # String and positional constructors without connecting
+        OracleDatasource ods2("oracle", "user", "pass", "db");
+        assertEq("oracle", ods2.getDriverName());
+        assertEq("user", ods2.getUserName());
+        assertEq("db", ods2.getDBName());
+    }
+
+    private offlineDatasourcePoolTest() {
+%ifdef NoSqlite3
+        testSkip("sqlite3 module not available for offline DatasourcePool wrapping test");
+%else
+        DatasourcePool dsp("sqlite3:@:memory:");
+        dsp.setConnectionName("test-pool-conn");
+        OracleDatasourcePool odsp(dsp);
+
+        assertEq("sqlite3", odsp.getDriverName());
+        assertEq("test-pool-conn", odsp.getConnectionName());
+        assertEq(dsp.getCapabilities(), odsp.getCapabilities());
+        assertEq(dsp.getOptionHash(), odsp.getOptionHash());
+        assertEq(dsp.getMaskedDescription(), odsp.getMaskedDescription());
+        assertFalse(odsp.inTransaction());
+        assertFalse(odsp.currentThreadInTransaction());
+        assertEq(0, odsp.currentThreadTransactionId());
+        assertTrue(odsp.getDS() === dsp);
+
+        assertFalse(odsp.hasMutationObserver());
+        odsp.setMutationObserver(*hash<SqlMutationDecisionInfo> sub (hash<SqlMutationEventInfo> ev) {
+            return NOTHING;
+        });
+        assertTrue(odsp.hasMutationObserver());
+        assertTrue(dsp.hasMutationObserver());
+        odsp.clearMutationObserver();
+        assertFalse(odsp.hasMutationObserver());
+%endif
+    }
+
+    private checkLiveWrapper(OracleDatasourceBase wrapper, AbstractDatasource raw, reference<int> auto_calls) {
+        on_exit {
+            if (wrapper.inTransaction()) {
+                wrapper.rollback();
+            }
+            if (raw.inTransaction()) {
+                raw.rollback();
+            }
+        }
+
+        # 1. selectTyped / vselectTyped / selectRowsTyped / vselectRowsTyped (auto info)
+        int before = auto_calls;
+        auto r_st = wrapper.selectTyped("select %v as id, %v as label from dual", 1, "one");
+        assertEq(raw.selectTyped("select %v as id, %v as label from dual", 1, "one"), r_st);
+        assertEq(1, r_st.id.size());
+        assertEq(1, int(r_st.id[0]));
+        assertEq("one", r_st.label[0]);
+        assertFalse(wrapper.inTransaction());
+        assertTrue(auto_calls > before, "selectTyped invokes autoCode");
+
+        before = auto_calls;
+        auto r_vst = wrapper.vselectTyped("select %v as id, %v as label from dual", (2, "two"));
+        assertEq(raw.vselectTyped("select %v as id, %v as label from dual", (2, "two")), r_vst);
+        assertEq(2, int(r_vst.id[0]));
+        assertEq("two", r_vst.label[0]);
+        assertFalse(wrapper.inTransaction());
+        assertTrue(auto_calls > before, "vselectTyped invokes autoCode");
+
+        # vselectTyped with NOTHING vargs (verifies *softlist<auto> nullable parameter)
+        auto r_vst_nil = wrapper.vselectTyped("select 3 as id from dual", NOTHING);
+        assertEq(raw.vselectTyped("select 3 as id from dual", NOTHING), r_vst_nil);
+        assertEq(3, int(r_vst_nil.id[0]));
+        assertFalse(wrapper.inTransaction());
+
+        before = auto_calls;
+        auto r_srt = wrapper.selectRowsTyped("select %v as id, %v as label from dual", 4, "four");
+        assertEq(raw.selectRowsTyped("select %v as id, %v as label from dual", 4, "four"), r_srt);
+        assertEq(1, r_srt.size());
+        assertEq(4, int(r_srt[0].id));
+        assertEq("four", r_srt[0].label);
+        assertFalse(wrapper.inTransaction());
+        assertTrue(auto_calls > before, "selectRowsTyped invokes autoCode");
+
+        before = auto_calls;
+        auto r_vsrt = wrapper.vselectRowsTyped("select %v as id, %v as label from dual", (5, "five"));
+        assertEq(raw.vselectRowsTyped("select %v as id, %v as label from dual", (5, "five")), r_vsrt);
+        assertEq(5, int(r_vsrt[0].id));
+        assertEq("five", r_vsrt[0].label);
+        assertFalse(wrapper.inTransaction());
+        assertTrue(auto_calls > before, "vselectRowsTyped invokes autoCode");
+
+        auto r_vsrt_nil = wrapper.vselectRowsTyped("select 6 as id from dual", NOTHING);
+        assertEq(raw.vselectRowsTyped("select 6 as id from dual", NOTHING), r_vsrt_nil);
+        assertEq(6, int(r_vsrt_nil[0].id));
+        assertFalse(wrapper.inTransaction());
+
+        # 2. OracleApplicationInfo overloads for typed methods
+        OracleApplicationInfo info("ext-client", "ext-mod", "ext-act");
+        auto r_st_info = wrapper.selectTyped(info, "select %v as id from dual", 7);
+        assertEq(7, int(r_st_info.id[0]));
+        assertFalse(wrapper.inTransaction());
+
+        auto r_vst_info = wrapper.vselectTyped(info, "select %v as id from dual", (8,));
+        assertEq(8, int(r_vst_info.id[0]));
+        assertFalse(wrapper.inTransaction());
+
+        auto r_srt_info = wrapper.selectRowsTyped(info, "select %v as id from dual", 9);
+        assertEq(9, int(r_srt_info[0].id));
+        assertFalse(wrapper.inTransaction());
+
+        auto r_vsrt_info = wrapper.vselectRowsTyped(info, "select %v as id from dual", (10,));
+        assertEq(10, int(r_vsrt_info[0].id));
+        assertFalse(wrapper.inTransaction());
+
+        # 3. selectColumnar / vselectColumnar (both auto and explicit OracleApplicationInfo)
+        before = auto_calls;
+        ColumnarResult cr1 = wrapper.selectColumnar("select %v as id, %v as label from dual", 11, "eleven");
+        assertEq(1, cr1.numRows());
+        assertEq(11, int(cr1.getColumn("id")[0]));
+        assertEq("eleven", cr1.getColumn("label")[0]);
+        assertFalse(wrapper.inTransaction());
+        assertTrue(auto_calls > before, "selectColumnar invokes autoCode");
+
+        ColumnarResult cr2 = wrapper.vselectColumnar("select %v as id from dual", (12,));
+        assertEq(1, cr2.numRows());
+        assertEq(12, int(cr2.getColumn("id")[0]));
+        assertFalse(wrapper.inTransaction());
+
+        ColumnarResult cr3 = wrapper.selectColumnar(info, "select %v as id from dual", 13);
+        assertEq(13, int(cr3.getColumn("id")[0]));
+        assertFalse(wrapper.inTransaction());
+
+        ColumnarResult cr4 = wrapper.vselectColumnar(info, "select %v as id from dual", (14,));
+        assertEq(14, int(cr4.getColumn("id")[0]));
+        assertFalse(wrapper.inTransaction());
+
+        # 4. Existing untyped vselectRow / vselect / vselectRows with NOTHING vargs
+        assertEq(15, int(wrapper.vselectRow("select 15 as id from dual", NOTHING).id));
+        assertEq(16, int(wrapper.vselect("select 16 as id from dual", NOTHING).id[0]));
+        assertEq(17, int(wrapper.vselectRows("select 17 as id from dual", NOTHING)[0].id));
+        assertFalse(wrapper.inTransaction());
+
+        # 5. 0-arg beginTransaction() + currentThreadTransactionId() + in-transaction preservation
+        assertEq(0, wrapper.currentThreadTransactionId());
+        wrapper.beginTransaction();
+        assertTrue(wrapper.inTransaction());
+        assertTrue(wrapper.currentThreadInTransaction());
+        int txid = wrapper.currentThreadTransactionId();
+        assertTrue(txid > 0, sprintf("expected positive txid in transaction, got %d", txid));
+
+        # Typed and columnar selects inside a transaction must NOT roll back the transaction
+        assertEq(18, int(wrapper.selectTyped("select 18 as id from dual").id[0]));
+        assertEq(19, int(wrapper.selectRowsTyped("select 19 as id from dual")[0].id));
+        assertEq(20, int(wrapper.selectColumnar("select 20 as id from dual").getColumn("id")[0]));
+        assertTrue(wrapper.inTransaction());
+        assertEq(txid, wrapper.currentThreadTransactionId());
+        wrapper.rollback();
+        assertFalse(wrapper.inTransaction());
+        assertEq(0, wrapper.currentThreadTransactionId());
+
+        # 6. getSQLStatement(), getDriverRealName(), and getOption() reach wrapped datasource/pool
+        assertEq("oracle", wrapper.getDriverRealName());
+        assertTrue(exists wrapper.getOption("optimal-numbers"));
+        AbstractSQLStatement stmt = wrapper.getSQLStatement();
+        on_exit stmt.rollback();
+        stmt.prepare("select 21 as id from dual");
+        assertTrue(stmt.next());
+        assertEq(21, int(stmt.fetchRow().id));
+    }
+
+    private liveDatasourceTest() {
+        if (!connstr) {
+            testSkip("no Oracle connection string configured (set QORE_DB_CONNSTR_ORACLE or pass -c)");
+        }
+        int auto_calls = 0;
+        code<*OracleApplicationInfo()> auto_cb = *OracleApplicationInfo sub () {
+            auto_calls++;
+            return new OracleApplicationInfo("test-client", "test-module", "test-action");
+        };
+        Datasource ds(connstr);
+        Datasource raw(connstr);
+        OracleDatasource ods(ds, auto_cb);
+        checkLiveWrapper(ods, raw, \auto_calls);
+    }
+
+    private liveDatasourcePoolTest() {
+        if (!connstr) {
+            testSkip("no Oracle connection string configured (set QORE_DB_CONNSTR_ORACLE or pass -c)");
+        }
+        int auto_calls = 0;
+        code<*OracleApplicationInfo()> auto_cb = *OracleApplicationInfo sub () {
+            auto_calls++;
+            return new OracleApplicationInfo("test-client", "test-module", "test-action");
+        };
+        DatasourcePool dsp(connstr);
+        DatasourcePool raw(connstr);
+        OracleDatasourcePool odsp(dsp, auto_cb);
+        checkLiveWrapper(odsp, raw, \auto_calls);
+    }
+}

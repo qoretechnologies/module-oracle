@@ -168,6 +168,9 @@ protected:
 
     DLLLOCAL void clearPlaceholder(ExceptionSink* xsink);
 
+    //! frees the Oracle bind of the node (buffers, descriptors, temporary LOBs), but not its value
+    DLLLOCAL void freeBind(ExceptionSink* xsink);
+
     DLLLOCAL void setValue(QoreValue v, ExceptionSink* xsink) {
         value.discard(xsink);
         value = v.refSelf();
@@ -189,6 +192,8 @@ protected:
 
     DLLLOCAL void bindValue(ExceptionSink* xsink, int pos, QoreValue v, bool in_only = true);
     DLLLOCAL void bindPlaceholder(int pos, ExceptionSink* xsink);
+    //! binds a binary placeholder (with its input value, if any) in an OCIRaw buffer
+    DLLLOCAL void bindBinaryPlaceholder(int pos, ExceptionSink* xsink);
     DLLLOCAL int bindDate(int pos, ExceptionSink* xsink);
 
 public:
@@ -199,6 +204,8 @@ public:
     OCIBind* bndp = nullptr;
 
     bool lob_allocated = false;
+    //! the service context of the session that made the temporary LOB (\a strlob)
+    const OCISvcCtx* lob_svchp = nullptr;
 
     // Variable indicator is used as a holder for QoreOracleStatement::bindByPos() indp argument
     // which holds information about NULLs in the bound/placeholder-ed value. See:
@@ -212,6 +219,16 @@ public:
     // See: OraBindNode::getValue() code.
     sb2 indicator = 0;
     dvoid* pIndicator;
+
+    //! the output value read since the last execution (output values are read by copying them, except the statement
+    //! handle of a result set, so a value read again must be this value); the statement of a \c "resultset"
+    //! placeholder is not kept here: it belongs to the caller, and a second read raises an exception
+    QoreValue output;
+    //! true if the output value was read since the last execution
+    bool output_read = false;
+    //! true if reading the output value failed since the last execution (ex: a result set's statement handle was
+    //! taken and fetching it failed): it is not read again until the next execution
+    bool output_failed = false;
 
     // for value nodes
     DLLLOCAL OraBindNode(QoreOracleStatement& stmt, QoreValue v) :
@@ -229,6 +246,7 @@ public:
 
     DLLLOCAL ~OraBindNode() {
         assert(!value);
+        assert(!output_read);
     }
 
 #ifdef DEBUG
@@ -253,7 +271,23 @@ public:
 
     DLLLOCAL void bind(int pos, ExceptionSink* xsink);
 
+    //! returns the output value of the placeholder; a value that is read again is the same value
     DLLLOCAL QoreValue getValue(bool horizontal, ExceptionSink* xsink);
+
+    //! releases the output value that was read since the last execution
+    DLLLOCAL void clearOutput(ExceptionSink* xsink) {
+        if (output_read) {
+            output.discard(xsink);
+            output = QoreValue();
+            output_read = false;
+            output_failed = false;
+        }
+    }
+
+    //! returns true if the node is a result set placeholder whose statement handle was taken by a read output value
+    DLLLOCAL bool needsHandle() const {
+        return !array && dtype == SQLT_RSET && !buf.ptr && isPlaceholder();
+    }
 
     DLLLOCAL int setupDateDescriptor(ExceptionSink* xsink);
 
@@ -270,6 +304,25 @@ protected:
     QoreListNode* args_copy = nullptr;
     bool hasOutput = false;
     bool defined = false;
+    //! true while the last bind of the values failed: the statement is not executed until they are bound again
+    /** set when a bind of the values starts or when binding a value node fails, cleared when all value nodes are set
+        by bind() or bindValues()
+    */
+    bool values_bind_failed = false;
+    //! true while the last bind of the placeholders failed: the statement is not executed until they are bound again
+    /** set when a bind of the placeholders starts or when binding a placeholder node fails, cleared when all
+        placeholder nodes are set by bind() or bindPlaceholders()
+    */
+    bool placeholders_bind_failed = false;
+
+    //! true if the output values can be read: set by a successful execution, cleared by each bind and execution and
+    //! when the statement is cleared or reset
+    bool output_ready = false;
+
+    //! returns true if the statement is not executed until it is bound again
+    DLLLOCAL bool bindFailed() const {
+        return values_bind_failed || placeholders_bind_failed;
+    }
 
     DLLLOCAL void parseQuery(const QoreListNode* args, ExceptionSink* xsink);
 
@@ -310,6 +363,14 @@ public:
     // reset the query but does not clear the SQL string or saved args
     DLLLOCAL void clear(ExceptionSink* xsink);
 
+    //! returns true if a lost connection freed the statement handle and the new session has not prepared it
+    /** The handles of all statements of the connection are freed with it (clear()); a statement that was not
+        executed in the session (only prepared or bound) is prepared again before it is bound or executed
+    */
+    DLLLOCAL bool freedByLostConnection() const {
+        return !stmthp && str;
+    }
+
     // this function is called after the connection has been lost and reconnected to recreate the statement
     DLLLOCAL int rebindAbortedConnection(ExceptionSink* xsink) {
         assert(str);
@@ -317,7 +378,16 @@ public:
         std::unique_ptr<QoreString> ns(str);
         str = nullptr;
 
-        return prepare(*ns, nullptr, false, xsink);
+        if (prepare(*ns, nullptr, false, xsink)) {
+            // a handle that holds no prepared and bound statement is freed with the bind handles of its nodes, and
+            // the SQL text and the values are kept, so that the next call prepares the statement again
+            clear(xsink);
+            if (!str) {
+                str = ns.release();
+            }
+            return -1;
+        }
+        return 0;
     }
 
     // this function is called when the DB connection has been lost to free all the statement's data

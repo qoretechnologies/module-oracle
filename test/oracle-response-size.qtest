@@ -185,11 +185,13 @@ class OracleResponseSizeTest inherits QUnit::Test {
         string obj_str_type = sprintf("o_ora_str_%d", pid);
         string obj_lob_type = sprintf("o_ora_lob_%d", pid);
         string coll_type = sprintf("c_ora_str_%d", pid);
+        string coll_num_type = sprintf("c_ora_num_%d", pid);
         on_exit {
             try {
                 ds.setOption("max_response_size", 0);
                 try { ds.exec("DROP TABLE " + tname); } catch () {}
                 try { ds.exec("DROP TYPE " + coll_type); } catch () {}
+                try { ds.exec("DROP TYPE " + coll_num_type); } catch () {}
                 try { ds.exec("DROP TYPE " + obj_lob_type); } catch () {}
                 try { ds.exec("DROP TYPE " + obj_str_type); } catch () {}
                 ds.commit();
@@ -209,6 +211,7 @@ class OracleResponseSizeTest inherits QUnit::Test {
         ds.exec(sprintf("CREATE TYPE %s AS OBJECT (val VARCHAR2(200))", obj_str_type));
         ds.exec(sprintf("CREATE TYPE %s AS OBJECT (val BLOB)", obj_lob_type));
         ds.exec(sprintf("CREATE TYPE %s AS TABLE OF VARCHAR2(200)", coll_type));
+        ds.exec(sprintf("CREATE TYPE %s AS TABLE OF NUMBER", coll_num_type));
         ds.commit();
 
         # 1. Nested CURSOR() over 5 rows: each single cursor (~108 bytes) is below 300,
@@ -243,6 +246,18 @@ class OracleResponseSizeTest inherits QUnit::Test {
             ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT s FROM %s ORDER BY id) AS %s) AS col FROM dual",
                 tname, coll_type));
         }, NOTHING, "Oracle COLLECTION of 5x100-byte strings exceeds 250-byte limit");
+
+        # 2d. NUMBER elements of a collection count with the size of their digits
+        ds.setOption("max_response_size", 120);
+        assertThrows("DBI:ORACLE:RESPONSE-SIZE-ERROR", "max_response_size.*120", sub () {
+            ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT 12345678901234567890 + id FROM %s) AS %s) AS col "
+                "FROM dual", tname, coll_num_type));
+        }, NOTHING, "Oracle COLLECTION of 5 numbers with 20 digits each does not fit into 120 bytes");
+        # five elements with 8 + 20 bytes each and the cell itself
+        ds.setOption("max_response_size", 300);
+        hash<auto> nums = ds.selectRow(sprintf("SELECT CAST(MULTISET(SELECT 12345678901234567890 + id FROM %s) "
+            "AS %s) AS col FROM dual", tname, coll_num_type));
+        assertEq(5, nums.col.size(), "Oracle COLLECTION of 5 numbers fits into 300 bytes");
 
         # 3. Open SQLStatement whose max_response_size is lowered below already-fetched bytes (no underflow)
         ds.setOption("max_response_size", 500);

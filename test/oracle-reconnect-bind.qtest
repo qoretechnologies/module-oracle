@@ -1,0 +1,221 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+#
+# a statement with binds is prepared and bound again after its connection is lost and made again
+#
+# needs QORE_DB_CONNSTR_ORACLE (with a host and port); the connection goes through a relay in this process, which
+# ends it
+
+%requires QUnit
+%requires oracle
+%exec-class OracleReconnectBindTest
+
+#! relays TCP connections from a local port to the database server; drop() ends the relayed connections
+class Relay {
+    private {
+        Socket listener();
+        string target;
+        Mutex m();
+        list<Socket> socks = ();
+        Counter threads();
+        bool stopping;
+    }
+
+    public {
+        int port;
+    }
+
+    constructor(string target) {
+        self.target = target;
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        threads.inc();
+        background acceptLoop();
+    }
+
+    private acceptLoop() {
+        on_exit threads.dec();
+        while (True) {
+            Socket c = listener.accept();
+            if (stopping) {
+                c.close();
+                break;
+            }
+            Socket s();
+            s.connect(target);
+            m.lock();
+            socks += (c, s);
+            m.unlock();
+            threads.inc();
+            threads.inc();
+            background pump(c, s);
+            background pump(s, c);
+        }
+    }
+
+    private pump(Socket from, Socket to) {
+        on_exit threads.dec();
+        try {
+            while (True) {
+                binary b = from.recvBinary(0, -1);
+                if (!b) {
+                    break;
+                }
+                to.send(b);
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            # the connection was ended
+        }
+        try { to.shutdown(); } catch () {}
+    }
+
+    #! ends all relayed connections
+    drop() {
+        m.lock();
+        on_exit m.unlock();
+        map ($1.shutdown(), $1.close()), socks;
+        socks = ();
+    }
+
+    #! ends the relay and waits for its threads
+    stop() {
+        stopping = True;
+        Socket s();
+        s.connect(sprintf("127.0.0.1:%d", port));
+        s.close();
+        drop();
+        threads.waitForZero();
+        listener.close();
+    }
+}
+
+class OracleReconnectBindTest inherits QUnit::Test {
+    private {
+        *Relay relay;
+    }
+
+    constructor() : QUnit::Test("Oracle reconnect with binds", "1.0", \ARGV) {
+        addTestCase("an execution with values and placeholders after a lost connection", \execTest());
+        addTestCase("a select with values after a lost connection", \selectTest());
+        addTestCase("the output of another statement after a lost connection", \otherStatementTest());
+        addTestCase("a statement bound before a lost connection", \boundStatementTest());
+        set_return_value(main());
+    }
+
+    globalTearDown() {
+        if (relay) {
+            relay.stop();
+        }
+    }
+
+    #! returns a datasource whose connection goes through the relay, in autocommit mode, so that a lost connection is
+    #! made again and the call executed again
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_ORACLE;
+        if (!target) {
+            testSkip("Oracle test database required");
+        }
+        hash<auto> h = parse_datasource(target);
+        if (!h.host || !h.port) {
+            testSkip("the Oracle connection needs a host and a port");
+        }
+        if (!relay) {
+            relay = new Relay(sprintf("%s:%d", h.host, h.port));
+        }
+        h.host = "127.0.0.1";
+        h.port = relay.port;
+        Datasource ds(h);
+        ds.setAutoCommit(True);
+        return ds;
+    }
+
+    # an execution with values and placeholders that loses its connection is executed again on the new one; it is
+    # prepared and bound again
+    private execTest() {
+        Datasource ds = openDb();
+        string sql = "begin :r := %v || 'x'; :n := %v + 1; :c := to_clob(%v); end;";
+        # a value of less than 4000 bytes is bound without a round trip (a longer one is a temporary CLOB, which the server
+        # makes when it is bound), so that the execution is the first call on the lost connection
+        string big = strmul("y", 3999);
+        assertEq({"r": "ax", "n": 2, "c": big}, ds.exec(sql, Type::String, "a", Type::Int, 1, "clob", big));
+        for (int i = 0; i < 3; ++i) {
+            relay.drop();
+            assertEq({"r": "bx", "n": 3, "c": big}, ds.exec(sql, Type::String, "b", Type::Int, 2, "clob", big),
+                sprintf("after loss %d", i));
+        }
+        relay.drop();
+        assertEq({"r": "cx", "n": 4, "c": "z"}, ds.exec(sql, Type::String, "c", Type::Int, 3, "clob", "z"));
+    }
+
+    private selectTest() {
+        Datasource ds = openDb();
+        string sql = "select %v || 'x' v, %v + 1 n, dbms_lob.getlength(%v) l from dual";
+        assertEq(({"v": "ax", "n": 2, "l": 3000},), ds.selectRows(sql, "a", 1, strmul("y", 3000)));
+        for (int i = 0; i < 3; ++i) {
+            relay.drop();
+            assertEq(({"v": "bx", "n": 3, "l": 3999},), ds.selectRows(sql, "b", 2, strmul("y", 3999)),
+                sprintf("after loss %d", i));
+        }
+    }
+
+    # a statement of the datasource is executed again after another call made the connection again
+    private otherStatementTest() {
+        Datasource ds = openDb();
+        SQLStatement other(ds);
+        on_exit other.close();
+        other.prepare("begin :r := %v || 'x'; :n := %v + 1; end;");
+        other.bind(Type::String, "a", Type::Int, 1);
+        other.exec();
+        assertEq({"r": "ax", "n": 2}, other.getOutput());
+        ds.commit();
+        relay.drop();
+        # this call makes the connection again
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        other.bind(Type::String, "c", Type::Int, 3);
+        other.exec();
+        assertEq({"r": "cx", "n": 4}, other.getOutput(), "executed again");
+        ds.commit();
+    }
+
+    # a statement that was bound and not executed when another call made the connection again is prepared and bound
+    # again on the new one, when it is executed or bound again
+    private boundStatementTest() {
+        Datasource ds = openDb();
+        SQLStatement other(ds);
+        on_exit other.close();
+        other.prepare("begin :r := %v || 'x'; :n := %v + 1; end;");
+        other.bind(Type::String, "a", Type::Int, 1);
+        relay.drop();
+        # this call makes the connection again
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        other.exec();
+        assertEq({"r": "ax", "n": 2}, other.getOutput(), "executed with the values bound before");
+        ds.commit();
+
+        SQLStatement second(ds);
+        on_exit second.close();
+        second.prepare("begin :r := %v || 'y'; :n := %v + 2; end;");
+        second.bind(Type::String, "b", Type::Int, 2);
+        relay.drop();
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        second.bind(Type::String, "c", Type::Int, 3);
+        second.exec();
+        assertEq({"r": "cy", "n": 5}, second.getOutput(), "bound again");
+        ds.commit();
+
+        # a bind that fails on the new session after some of its values were bound; the next bind binds all values
+        SQLStatement third(ds);
+        on_exit third.close();
+        third.prepare("begin :r := %v || 'z'; :n := %v + 3; end;");
+        third.bind(Type::String, "d", Type::Int, 4);
+        relay.drop();
+        assertEq(1, ds.selectRow("select 1 n from dual").n);
+        assertThrows("DBI:ORACLE:BIND-ERROR", \third.bind(), (Type::String, "e", Type::Int, @nan@n));
+        third.bind(Type::String, "f", Type::Int, 5);
+        third.exec();
+        assertEq({"r": "fz", "n": 8}, third.getOutput(), "bound again after a failed bind");
+        ds.commit();
+    }
+
+}

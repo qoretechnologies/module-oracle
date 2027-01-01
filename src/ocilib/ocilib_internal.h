@@ -1458,5 +1458,9 @@ boolean OCI_SetDefaultFormatNumeric
 #endif
 
 
+/* closes the network connection of a session whose client and server are out of step (ORA-12609); defined by the
+   driver (QoreOracleConnection::detachOutOfStepSession()) */
+void qore_oracle_session_out_of_step(void* usrdata);
+
 #endif    /* OCILIB_COMMON_FUNCTIONS_H_INCLUDED */
 

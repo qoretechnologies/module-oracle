@@ -1,0 +1,198 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%requires oracle
+
+%exec-class OracleIntervalDsTest
+
+class OracleIntervalDsTest inherits QUnit::Test {
+    private {
+        *string connstr;
+    }
+
+    constructor() : QUnit::Test("OracleIntervalDsTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_ORACLE;
+        addTestCase("fetch single INTERVAL DAY TO SECOND and YEAR TO MONTH", \fetchSingleTest());
+        addTestCase("bind and fetch single INTERVAL DAY TO SECOND values", \bindSingleDsTest());
+        addTestCase("bind and fetch single INTERVAL YEAR TO MONTH values", \bindSingleYmTest());
+        addTestCase("bind list of INTERVAL DAY TO SECOND values with NULLs", \bindListDsTest());
+        addTestCase("bind scalar INTERVAL DAY TO SECOND alongside a list", \bindScalarInListDsTest());
+        addTestCase("bind list of INTERVAL YEAR TO MONTH values", \bindListYmTest());
+        addTestCase("reject mixed interval kinds and combined YM+DS intervals", \negativeTests());
+        set_return_value(main());
+    }
+
+    private Datasource getDs() {
+        if (!connstr) {
+            testSkip("QORE_DB_CONNSTR_ORACLE not set");
+        }
+        return new Datasource(connstr);
+    }
+
+    private fetchSingleTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        hash<auto> r = ds.selectRow(
+            "select numtodsinterval(93784.123456, 'SECOND') as pos, "
+            "numtodsinterval(-93784.123456, 'SECOND') as neg, "
+            "numtodsinterval(0, 'SECOND') as zero_ds, "
+            "numtoyminterval(14, 'MONTH') as pos_ym, "
+            "numtoyminterval(-14, 'MONTH') as neg_ym "
+            "from dual"
+        );
+        assertEq(P1DT2H3M4.123456S, r.pos);
+        assertEq(-P1DT2H3M4.123456S, r.neg);
+        assertEq(PT0S, r.zero_ds);
+        assertEq(P1Y2M, r.pos_ym);
+        assertEq(-P1Y2M, r.neg_ym);
+    }
+
+    private bindSingleDsTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        list<hash<auto>> cases = (
+            {"in": P1DT2H3M4.123456S, "exp": P1DT2H3M4.123456S},
+            {"in": -P1DT2H3M4.123456S, "exp": -P1DT2H3M4.123456S},
+            {"in": PT0S, "exp": PT0S},
+            {"in": hours(30), "exp": P1DT6H},
+            {"in": -hours(30), "exp": -P1DT6H},
+            {"in": seconds(90061), "exp": P1DT1H1M1S},
+            {"in": microseconds(500001), "exp": PT0.500001S},
+        );
+        foreach hash<auto> c in (cases) {
+            hash<auto> r = ds.selectRow("select %v as iv from dual", c."in");
+            assertEq(c.exp, r.iv, sprintf("single DS bind %y", c."in"));
+        }
+
+        # Verify PL/SQL bind into typed INTERVAL DAY(9) TO SECOND(6) and arithmetic
+        hash<auto> pr = ds.selectRow(
+            "select extract(day from %v) as d, extract(hour from %v) as h, "
+            "extract(minute from %v) as m, extract(second from %v) as s from dual",
+            P1DT2H3M4.123456S, P1DT2H3M4.123456S, P1DT2H3M4.123456S, P1DT2H3M4.123456S
+        );
+        assertEq(1, pr.d);
+        assertEq(2, pr.h);
+        assertEq(3, pr.m);
+        assertEq(4.123456n, pr.s);
+    }
+
+    private bindSingleYmTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        hash<auto> r = ds.selectRow("select %v as pos, %v as neg, %v as m26 from dual",
+            P1Y2M, -P1Y2M, months(26));
+        assertEq(P1Y2M, r.pos);
+        assertEq(-P1Y2M, r.neg);
+        assertEq(P2Y2M, r.m26);
+    }
+
+    private bindListDsTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        string tbl = "t_iv402_list_" + getpid();
+        ds.exec("create global temporary table " + tbl
+            + " (id number, iv interval day(9) to second(6)) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+
+        list<auto> ids = (1, 2, 3, 4, 5);
+        list<auto> vals = (P1DT2H3M4.123456S, -P0DT0H5M6.5S, NULL, hours(30), PT0S);
+        ds.exec("insert into " + tbl + " values (%v, %v)", ids, vals);
+
+        hash<auto> rows = ds.select("select id, iv from " + tbl + " order by id");
+        assertEq(ids, rows.id);
+        assertEq((P1DT2H3M4.123456S, -P0DT0H5M6.5S, NULL, P1DT6H, PT0S), rows.iv);
+
+        # Leading NULL in interval list
+        ds.exec("delete from " + tbl);
+        ds.exec("insert into " + tbl + " values (%v, %v)", (1, 2), (NULL, P2DT3H));
+        hash<auto> rows2 = ds.select("select id, iv from " + tbl + " order by id");
+        assertEq((NULL, P2DT3H), rows2.iv);
+    }
+
+    private bindScalarInListDsTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        string tbl = "t_iv402_sc_" + getpid();
+        ds.exec("create global temporary table " + tbl
+            + " (id number, iv interval day(9) to second(6)) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+
+        ds.exec("insert into " + tbl + " values (%v, %v)", (10, 20, 30), P1DT2H3M4.123456S);
+        hash<auto> rows = ds.select("select id, iv from " + tbl + " order by id");
+        assertEq((10, 20, 30), rows.id);
+        assertEq((P1DT2H3M4.123456S, P1DT2H3M4.123456S, P1DT2H3M4.123456S), rows.iv);
+    }
+
+    private bindListYmTest() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        string tbl = "t_iv402_ym_" + getpid();
+        ds.exec("create global temporary table " + tbl
+            + " (id number, iv interval year(4) to month) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+
+        ds.exec("insert into " + tbl + " values (%v, %v)", (1, 2, 3), (P1Y2M, -P2Y3M, NULL));
+        hash<auto> rows = ds.select("select id, iv from " + tbl + " order by id");
+        assertEq((P1Y2M, -P2Y3M, NULL), rows.iv);
+
+        # Leading zero interval before YM element
+        ds.exec("delete from " + tbl);
+        ds.exec("insert into " + tbl + " values (%v, %v)", (1, 2), (PT0S, P1Y));
+        hash<auto> rows2 = ds.select("select id, iv from " + tbl + " order by id");
+        assertEq((P0Y, P1Y), rows2.iv);
+    }
+
+    private negativeTests() {
+        Datasource ds = getDs();
+        on_exit ds.rollback();
+
+        # Combined year-month + day-second relative date cannot bind to a single Oracle interval type
+        assertThrows("DBI:ORACLE:BIND-ERROR", \ds.selectRow(), ("select %v from dual", P1Y2DT3H));
+
+        # Mixing absolute and relative dates in an array bind is rejected
+        string tbl = "t_iv402_neg_" + getpid();
+        ds.exec("create global temporary table " + tbl
+            + " (id number, iv interval day(9) to second(6)) on commit preserve rows");
+        on_exit {
+            try {
+                ds.exec("truncate table " + tbl);
+                ds.exec("drop table " + tbl);
+            } catch () {
+            }
+        }
+        assertThrows("ARRAY-BIND-ERROR", \ds.exec(),
+            ("insert into " + tbl + " values (%v, %v)", (1, 2), (P1D, 2026-01-01Z)));
+        assertThrows("ARRAY-BIND-ERROR", \ds.exec(),
+            ("insert into " + tbl + " values (%v, %v)", (1, 2), (2026-01-01Z, P1D)));
+        assertThrows("ARRAY-BIND-ERROR", \ds.exec(),
+            ("insert into " + tbl + " values (%v, %v)", (1, 2), (P1D, P1Y)));
+    }
+}

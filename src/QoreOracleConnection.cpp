@@ -476,6 +476,7 @@ QoreOracleConnection::QoreOracleConnection(Datasource &n_ds, ExceptionSink *xsin
    // fake the OCI_Connection
    ocilib_cn->err = errhp;
    ocilib_cn->cxt = svchp;
+   ocilib_cn->session_lost = lost;
    ocilib_cn->tinfs = OCI_ListCreate2(&ocilib, OCI_IPC_TYPE_INFO);
 
    ocilib_cn->svr = srvhp;                        // OCI server handle
@@ -527,8 +528,15 @@ QoreOracleConnection::~QoreOracleConnection() {
       logoff();
 
    if (ocilib_cn) {
-      if (ocilib_cn->tinfs)
+      // every statement and its values are freed before the connection
+      assert(!current_objects);
+      assert(!retired_objects);
+      closeRetiredTypeDescriptions();
+      if (ocilib_cn->tinfs) {
+         // the cache is not retired when the session was abandoned or detached before (see logoff())
+         OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
          OCI_ListFree(&ocilib, ocilib_cn->tinfs);
+      }
 
       OCI_FREE(ocilib_cn->fmt_num);
 
@@ -564,9 +572,42 @@ QoreOracleConnection::~QoreOracleConnection() {
    }
 }
 
-void QoreOracleConnection::clearCache() {
-   OCI_ListForEach(&ocilib, ocilib_cn->tinfs, (boolean (*)(void *)) OCI_TypeInfoClose);
-   OCI_ListClear(&ocilib, ocilib_cn->tinfs);
+void QoreOracleConnection::retireTypeDescriptions() {
+    OCI_List* list = ocilib_cn->tinfs;
+    {
+        AutoLocker al(list->mutex);
+        // the items of the list are put in front of the retired ones, which needs no allocation; the
+        // descriptions are kept until no object can use them
+        if (list->head) {
+            OCI_Item* last = list->head;
+            while (last->next) {
+                last = last->next;
+            }
+            last->next = retired_types;
+            retired_types = list->head;
+            list->head = nullptr;
+            list->count = 0;
+        }
+    }
+    retired_objects += current_objects;
+    current_objects = 0;
+    ++type_generation;
+    if (!retired_objects && !call_depth) {
+        closeRetiredTypeDescriptions();
+    }
+}
+
+void QoreOracleConnection::closeRetiredTypeDescriptions() {
+    OCI_Item* item = retired_types;
+    retired_types = nullptr;
+    while (item) {
+        OCI_Item* next = item->next;
+        OCI_TypeInfo* typinf = static_cast<OCI_TypeInfo*>(item->data);
+        OCI_TypeInfoClose(typinf);
+        OCI_MemFree(typinf);
+        OCI_MemFree(item);
+        item = next;
+    }
 }
 
 void QoreOracleConnection::markCommitOutcomeUnknown(ExceptionSink* xsink) {
@@ -789,9 +830,9 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             xsink->raiseException("DBI:ORACLE:TRANSACTION-ERROR", "the receive timeout of the connection to the "
                 "Oracle database server ended a call while in a transaction; %s", oracle_lost_transaction(call));
         }
+        // Clearing array binds must not try to free temporary LOBs on the timed-out session.
+        setLost(true);
         if (owner_reconnects) {
-            // the session cannot be used again: it is not ended when the owner closes the connection
-            lost = true;
             return false;
         }
         clearStatements(nullptr, xsink);
@@ -817,6 +858,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             abortConnection(xsink);
             return false;
         }
+        setLost(false);
         clearWarnings();
         // close all statements and remove private data but leave datasource open
         ds.connectionRecovered(xsink);
@@ -841,7 +883,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     }
 
     // the session is gone: its resources (ex: temporary LOBs) were released by the server and cannot be freed
-    lost = true;
+    setLost(true);
     // the server can have executed the call before the connection was lost
     if (call) {
         call->setUnknown();
@@ -910,7 +952,7 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
             return false;
         }
 
-        lost = false;
+        setLost(false);
 
         // clear warnings
         clearWarnings();
@@ -945,6 +987,32 @@ bool QoreOracleConnection::handleError(ExceptionSink* xsink, const char* who, bo
     // free state completely and close the datasource
     abortConnection(xsink);
     return false;
+}
+
+void QoreOracleConnection::freeTemporaryLob(OCILobLocator* loc) {
+    if (OCILobFreeTemporary(svchp, errhp, loc) != OCI_ERROR) {
+        return;
+    }
+    sb4 code = 0;
+    text buf[QORE_OCI_ERROR_MSG_SIZE];
+    OCIErrorGet(errhp, 1, nullptr, &code, buf, sizeof(buf), OCI_HTYPE_ERROR);
+    if (code == 12609) {
+        detachOutOfStepSession();
+    }
+}
+
+void qore_oracle_session_out_of_step(void* usrdata) {
+    if (usrdata) {
+        static_cast<QoreOracleConnection*>(usrdata)->detachOutOfStepSession();
+    }
+}
+
+void QoreOracleConnection::setLost(bool l) {
+    lost = l;
+    // the temporary LOBs of objects and collections (ocilib) ask the same
+    if (ocilib_cn) {
+        ocilib_cn->session_lost = l;
+    }
 }
 
 void QoreOracleConnection::resetStatements(ExceptionSink* xsink) {
