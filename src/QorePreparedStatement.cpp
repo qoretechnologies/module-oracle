@@ -2392,7 +2392,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         dtype = SQLT_NTY;
 
         // It seems the value is string instead of hash for IN only NTY since the IN/OUT implementation
-        // Qorus #802 Oracle NTY binding by placeholder ends with BIND-ERROR: type 'OracleCollection' is not
+        // Oracle NTY binding by placeholder ends with BIND-ERROR: type 'OracleCollection' is not
         // supported for SQL binding by value and placeholder (eg IN OUT)
         switch (value.getType()) {
             case NT_STRING: {
@@ -2432,7 +2432,7 @@ void OraBindNode::bindPlaceholder(int pos, ExceptionSink* xsink) {
         dtype = SQLT_NTY;
 
         // It seems the value is string instead of hash for IN only NTY since the IN/OUT implementation
-        // Qorus #802 Oracle NTY binding by placeholder ends with BIND-ERROR: type 'OracleCollection' is not
+        // Oracle NTY binding by placeholder ends with BIND-ERROR: type 'OracleCollection' is not
         // supported for SQL binding by value and placeholder (eg IN OUT)
         switch (value.getType()) {
             case NT_STRING: {

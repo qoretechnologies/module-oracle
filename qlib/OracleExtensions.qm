@@ -531,8 +531,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto exec(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -551,8 +551,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto execRaw(string sql) {
         bool doRollback = setAutomaticDBInfo();
@@ -572,8 +572,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto select(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -592,8 +592,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto selectTyped(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -612,8 +612,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval ColumnarResult a columnar result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     ColumnarResult selectColumnar(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -632,8 +632,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto selectRow(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -652,8 +652,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto selectRows(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -672,8 +672,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto selectRowsTyped(string sql, ...) {
         bool doRollback = setAutomaticDBInfo();
@@ -692,8 +692,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vexec(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -713,8 +713,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vselect(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -733,8 +733,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vselectTyped(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -753,8 +753,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval ColumnarResult a columnar result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     ColumnarResult vselectColumnar(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -773,8 +773,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vselectRow(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -793,8 +793,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vselectRows(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
@@ -813,8 +813,8 @@ public class OracleDatasourceBase inherits Qore::SQL::AbstractDatasource, Oracle
         @retval auto a result as in parent class method
 
     This method tries to find application info automatically. The previously set
-    info (beginTransaction, setAppInfo) is used or a context related info
-    is used in Qorus Integration Engine.
+    info (beginTransaction, setAppInfo) is used or the info that the
+    code for automatic info returns, if there is any.
      */
     auto vselectRowsTyped(string sql, *softlist<auto> vargs) {
         bool doRollback = setAutomaticDBInfo();
