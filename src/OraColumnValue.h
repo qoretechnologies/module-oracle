@@ -25,6 +25,9 @@
 
 #define _ORACOLUMNVALUE_H
 
+#include <map>
+#include <memory>
+#include <string>
 #include <vector>
 
 struct q_lng {
@@ -100,6 +103,13 @@ union ora_value {
 
 class QoreOracleStatement;
 
+//! The columns of a result set that hold nested cursors, by their key in the result
+/** The value of a nested cursor cannot be told from a collection of objects by its type
+*/
+struct OraCursorShape {
+    std::map<std::string, std::unique_ptr<OraCursorShape>> cursors;
+};
+
 struct OraColumnValue {
     QoreOracleStatement& stmt;
     union ora_value buf;  // union containing data for value
@@ -110,6 +120,8 @@ struct OraColumnValue {
     bool alt_output = false;
     //! the session generation of the type description of the object or collection held (see setObject())
     unsigned obj_generation = 0;
+    //! if set, the nested cursors of the result set that is read are recorded here
+    OraCursorShape* cursor_shape = nullptr;
 
     DLLLOCAL OraColumnValue(QoreOracleStatement& n_stmt, ub2 n_dtype = 0, int n_subdtype = SQLT_NTY_NONE) : stmt(n_stmt), dtype(n_dtype), subdtype(n_subdtype) {
         //printd(5, "OraColumnValue::OraColumnValue() this: %p\n", this);

@@ -43,6 +43,7 @@ static bool oracle_columnar_decimal_metadata_supported(sb2 precision, sb1 scale)
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #endif
 
@@ -697,6 +698,27 @@ QoreHashNode* QoreOracleStatement::fetchRow(OraResultSet& resultset, ExceptionSi
     return h.release();
 }
 
+void QoreOracleStatement::recordCursors(OraResultSet& resultset) {
+    if (!cursor_shape) {
+        return;
+    }
+    // duplicate column names get the same suffixes as in the result
+    std::set<std::string> keys;
+    for (OraColumnBuffer* col : resultset.clist) {
+        std::string key = col->name.c_str();
+        for (unsigned num = 1; !keys.insert(key).second; ++num) {
+            key = std::string(col->name.c_str()) + "_" + std::to_string(num);
+        }
+        if (col->dtype == SQLT_RSET) {
+            std::unique_ptr<OraCursorShape>& shape = cursor_shape->cursors[key];
+            if (!shape) {
+                shape = std::make_unique<OraCursorShape>();
+            }
+            col->cursor_shape = shape.get();
+        }
+    }
+}
+
 QoreValue QoreOracleStatement::readLob(OCILobLocator* lobp, bool clob, ExceptionSink* xsink) {
     const int64 limit = getMaxResponseSize();
     const uint64_t before = getRemainingResponseBytes();
@@ -749,6 +771,7 @@ QoreListNode* QoreOracleStatement::fetchRows(OraResultSet& resultset, int rows, 
     if (resultset.define("QoreOracleStatement::fetchRows():define", xsink)) {
         return nullptr;
     }
+    recordCursors(resultset);
 
     // now finally fetch the data
     int row_count = 0;
@@ -862,6 +885,7 @@ QoreHashNode* QoreOracleStatement::fetchColumns(OraResultSet& resultset, int row
     if (resultset.define("QoreOracleStatement::fetchColumns():define", xsink)) {
         return nullptr;
     }
+    recordCursors(resultset);
 
     int num_rows = 0;
 

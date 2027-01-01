@@ -20,6 +20,7 @@ class OracleOutputTest inherits QUnit::Test {
         addTestCase("no output after a bind without an execution", \bindWithoutExecTest());
         addTestCase("output values read twice and after an execution without a bind", \typesTest());
         addTestCase("result set output read twice and after an execution without a bind", \resultSetTest());
+        addTestCase("the form of a result set", \resultSetFormTest());
         addTestCase("execArgs() and getOutput() for two blocks", \execArgsTest());
         addTestCase("array bind with returning", \returningTest());
         addTestCase("commit and rollback with statements open after their result sets were dropped",
@@ -163,6 +164,78 @@ class OracleOutputTest inherits QUnit::Test {
         stmt.exec();
         SQLStatement rs2 = stmt.getOutput().r;
         assertEq(({"v": 3},), rs2.fetchRows(), "executed again");
+    }
+
+    private resultSetFormTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+
+        # two rows, two columns with the same name, a NULL, and a nested cursor with its own nested cursor
+        string inner = "cursor(select level n, cursor(select dummy d from dual) c2 from dual "
+            "connect by level <= q.v) c";
+        string sql = "begin open :r for select q.v v, nullif(q.v, 1) v, " + inner + " from "
+            "(select level v from dual connect by level <= 2) q order by q.v; end;";
+        hash<auto> columns = {
+            "v": (1, 2),
+            "v_1": (NULL, 2),
+            "c": (
+                {"n": (1,), "c2": ({"d": ("X",)},)},
+                {"n": (1, 2), "c2": ({"d": ("X",)}, {"d": ("X",)})},
+            ),
+        };
+        list<auto> rows = (
+            {"v": 1, "v_1": NULL, "c": ({"n": 1, "c2": ({"d": "X"},)},)},
+            {"v": 2, "v_1": 2, "c": ({"n": 1, "c2": ({"d": "X"},)}, {"n": 2, "c2": ({"d": "X"},)})},
+        );
+
+        stmt.prepare(sql);
+        stmt.bindPlaceholders(Type::Hash);
+        stmt.exec();
+        assertEq(columns, stmt.getOutput().r, "columns first");
+        assertEq(rows, stmt.getOutputRows().r, "then rows");
+        assertEq(rows, stmt.getOutputRows().r, "rows again");
+        assertEq(columns, stmt.getOutput().r, "and columns again");
+
+        stmt.exec();
+        assertEq(rows, stmt.getOutputRows().r, "rows first");
+        assertEq(columns, stmt.getOutput().r, "then columns");
+        assertEq(rows, stmt.getOutputRows().r, "and rows again");
+
+        # values that were returned before are not changed by a later conversion
+        hash<auto> kept = stmt.getOutput();
+        stmt.getOutputRows();
+        assertEq(columns, kept.r);
+
+        # a result set without rows
+        stmt.close();
+        stmt.prepare("begin open :r for select dummy d from dual where 1 = 0; end;");
+        stmt.bindPlaceholders(Type::Hash);
+        stmt.exec();
+        hash<auto> empty_columns = stmt.getOutput();
+        assertEq((), stmt.getOutputRows().r, "no rows after columns");
+        stmt.exec();
+        assertEq((), stmt.getOutputRows().r, "no rows");
+        assertEq(empty_columns.r, stmt.getOutput().r, "columns after no rows");
+
+        # other values are the same in both forms, also lists and hashes
+        stmt.close();
+        stmt.prepare("begin :s := 'a'; end;");
+        stmt.bindPlaceholders(Type::String);
+        stmt.exec();
+        assertEq("a", stmt.getOutput().s);
+        assertEq("a", stmt.getOutputRows().s);
+
+        # a converted result set is not counted again: 8 bytes for the result set and 2 rows with 8 + 1 bytes
+        ds.setOption("max_response_size", 26);
+        on_exit ds.setOption("max_response_size", 0);
+        stmt.close();
+        stmt.prepare("begin open :r for select to_char(level) s from dual connect by level <= 2; end;");
+        stmt.bindPlaceholders(Type::Hash);
+        stmt.exec();
+        assertEq({"s": ("1", "2")}, stmt.getOutput().r);
+        assertEq(({"s": "1"}, {"s": "2"}), stmt.getOutputRows().r);
     }
 
     private execArgsTest() {

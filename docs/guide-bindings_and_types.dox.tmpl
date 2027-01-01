@@ -68,6 +68,9 @@ hash<auto> result = ds.exec("begin h3g_psft_order_import.insert_h3g_psft_custome
     placeholder whose output value could not be read.  When a read fails at a placeholder, the result sets that the read
     took before it count as taken.
 
+    \c SQLStatement::getOutput() returns the result set of a \c "hash" placeholder as a hash of columns and
+    \c SQLStatement::getOutputRows() as a list of rows, in any order of the calls.
+
     An in/out placeholder that is executed again without a new bind sends the output value of the execution before as
     its input value (ex: \c NULL, if the execution before gave it no value).
 

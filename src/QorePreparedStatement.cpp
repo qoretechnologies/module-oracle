@@ -2535,7 +2535,75 @@ void OraBindNode::resetValue(ExceptionSink* xsink) {
     dtype = 0;
 }
 
+//! converts the value of a result set between a hash of columns and a list of rows, with its nested cursors
+/** @param v the value of the result set; any other value is returned as it is
+    @param horizontal the form to return: true = list of rows, false = hash of columns
+    @param shape the nested cursors of the result set
+    @param xsink Qore-language exceptions are raised here
+*/
+static QoreValue ora_convert_result_set(const QoreValue v, bool horizontal, const OraCursorShape& shape,
+        ExceptionSink* xsink) {
+    auto convert_cell = [&shape, horizontal, xsink] (const char* key, const QoreValue cell) -> QoreValue {
+        auto i = shape.cursors.find(key);
+        return i == shape.cursors.end()
+            ? cell.refSelf()
+            : ora_convert_result_set(cell, horizontal, *i->second, xsink);
+    };
+
+    if (horizontal && v.getType() == NT_HASH) {
+        const QoreHashNode* columns = v.get<const QoreHashNode>();
+        ReferenceHolder<QoreListNode> rows(new QoreListNode(autoTypeInfo), xsink);
+        // the columns have the same number of values
+        size_t size = 0;
+        if (!columns->empty()) {
+            size = columns->getKeyValue(columns->getFirstKey()).get<const QoreListNode>()->size();
+        }
+        for (size_t row = 0; row < size; ++row) {
+            if (!(row % 100) && qore_check_cancel(xsink)) {
+                return QoreValue();
+            }
+            ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
+            ConstHashIterator i(columns);
+            while (i.next()) {
+                h->setKeyValue(i.getKey(),
+                    convert_cell(i.getKey(), i.get().get<const QoreListNode>()->retrieveEntry(row)), xsink);
+                if (*xsink) {
+                    return QoreValue();
+                }
+            }
+            rows->push(h.release(), xsink);
+        }
+        return rows.release();
+    }
+
+    if (!horizontal && v.getType() == NT_LIST) {
+        const QoreListNode* rows = v.get<const QoreListNode>();
+        // a result set without rows has no columns in this form, as when it is fetched in it
+        ReferenceHolder<QoreHashNode> columns(new QoreHashNode(autoTypeInfo), xsink);
+        for (size_t row = 0, size = rows->size(); row < size; ++row) {
+            if (!(row % 100) && qore_check_cancel(xsink)) {
+                return QoreValue();
+            }
+            ConstHashIterator i(rows->retrieveEntry(row).get<const QoreHashNode>());
+            while (i.next()) {
+                if (!row) {
+                    columns->setKeyValue(i.getKey(), new QoreListNode(autoTypeInfo), xsink);
+                }
+                ValueHolder cell(convert_cell(i.getKey(), i.get()), xsink);
+                if (*xsink) {
+                    return QoreValue();
+                }
+                columns->getKeyValue(i.getKey()).get<QoreListNode>()->push(cell.release(), xsink);
+            }
+        }
+        return columns.release();
+    }
+
+    return v.refSelf();
+}
+
 QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
+    const bool result_set = !array && dtype == SQLT_RSET && !alt_output;
     //printd(5, "AbstractQoreNode* OraBindNode::getValue() %d\n", indicator);
     // a value that is read again is the value read first (the statement handle of a result set is taken by the
     // first read)
@@ -2551,6 +2619,16 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
                 "can be read again after the next execution", data.getName());
             return QoreValue();
         }
+        // the cursor was fetched by the first read: its value is converted if the other form is requested
+        if (result_set && output_horizontal != horizontal) {
+            ValueHolder converted(ora_convert_result_set(output, horizontal, output_shape, xsink), xsink);
+            if (*xsink) {
+                return QoreValue();
+            }
+            output.discard(xsink);
+            output = converted.release();
+            output_horizontal = horizontal;
+        }
         return output.refSelf();
     }
 
@@ -2564,6 +2642,10 @@ QoreValue OraBindNode::getValue(bool horizontal, ExceptionSink* xsink) {
     } else if (indicator != 0) {
         rv = null();
     } else {
+        if (result_set) {
+            output_horizontal = horizontal;
+            cursor_shape = &output_shape;
+        }
         // the value is copied: the buffers stay bound for the next execution
         rv = OraColumnValue::getValue(xsink, horizontal, false);
     }

@@ -229,6 +229,10 @@ public:
     //! true if reading the output value failed since the last execution (ex: a result set's statement handle was
     //! taken and fetching it failed): it is not read again until the next execution
     bool output_failed = false;
+    //! the form of a result set in \a output: true = list of rows, false = hash of columns
+    bool output_horizontal = false;
+    //! the nested cursors of the result set in \a output, for converting it to the other form
+    OraCursorShape output_shape;
 
     // for value nodes
     DLLLOCAL OraBindNode(QoreOracleStatement& stmt, QoreValue v) :
@@ -272,6 +276,10 @@ public:
     DLLLOCAL void bind(int pos, ExceptionSink* xsink);
 
     //! returns the output value of the placeholder; a value that is read again is the same value
+    /** @param horizontal the form of a result set: true = list of rows, false = hash of columns; a result set that is
+        read again in the other form is converted, as its cursor can be fetched only once
+        @param xsink Qore-language exceptions are raised here
+    */
     DLLLOCAL QoreValue getValue(bool horizontal, ExceptionSink* xsink);
 
     //! releases the output value that was read since the last execution
@@ -281,6 +289,7 @@ public:
             output = QoreValue();
             output_read = false;
             output_failed = false;
+            output_shape.cursors.clear();
         }
     }
 

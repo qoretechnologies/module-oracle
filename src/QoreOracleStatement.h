@@ -117,6 +117,8 @@ protected:
     bool shared_response_budget;
     //! accumulated response bytes for max_response_size enforcement; shared across nested SQLT_RSET cursors (qore#10299)
     std::shared_ptr<uint64_t> response_bytes_counter;
+    //! if set, the nested cursors of the result set are recorded here when it is fetched
+    OraCursorShape* cursor_shape = nullptr;
 
     //! returns if a statement of the given type (OCI_ATTR_STMT_TYPE) can commit
     /** The type is set by the client when the statement is prepared.
@@ -124,6 +126,9 @@ protected:
     DLLLOCAL static OracleCommitKind getCommitKind(ub2 stype, const char* sql);
 
     DLLLOCAL int setPrefetch(ExceptionSink* xsink, int rows = PREFETCH_DEFAULT);
+
+    //! records the columns of \a resultset that hold nested cursors, if requested with setCursorShape()
+    DLLLOCAL void recordCursors(OraResultSet& resultset);
 
 public:
     DLLLOCAL QoreOracleStatement(Datasource* ds, OCIStmt* stmthp = nullptr,
@@ -183,6 +188,11 @@ public:
 
     DLLLOCAL void consumeResponseBytes(uint64_t bytes) {
         *response_bytes_counter += bytes;
+    }
+
+    //! Requests that the nested cursors of the result set are recorded in \a shape when it is fetched
+    DLLLOCAL void setCursorShape(OraCursorShape* shape) {
+        cursor_shape = shape;
     }
 
     //! Reads a LOB in blocks; each block is counted against max_response_size before it is stored (qore#10299)

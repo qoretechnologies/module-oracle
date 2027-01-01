@@ -53,6 +53,9 @@
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)
+    - @ref Qore::SQL::SQLStatement::getOutput() "SQLStatement::getOutput()" returns a result set as a hash of columns
+      and @ref Qore::SQL::SQLStatement::getOutputRows() "SQLStatement::getOutputRows()" as a list of rows also if the
+      other method was called first (see @ref ora_output_values)
     - \c NCLOB values can be read; before, the exception \c ORA-24806 was raised
     - <tt>EMPTY_CLOB()</tt> and <tt>EMPTY_BLOB()</tt> in a query and empty LOBs in objects and collections are read as
       empty values; before, an exception was raised

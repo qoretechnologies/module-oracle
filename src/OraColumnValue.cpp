@@ -240,6 +240,7 @@ QoreValue OraColumnValue::getValue(ExceptionSink *xsink, bool horizontal, bool d
             if (!alt_output) {
                 QoreOracleStatement tstmt(stmt.getDatasource(), (OCIStmt*)buf.ptr,
                     stmt.getResponseBytesCounter());
+                tstmt.setCursorShape(cursor_shape);
                 QoreValue rv = horizontal
                     ? QoreValue(tstmt.fetchRows(xsink))
                     : QoreValue(tstmt.fetchColumns(false, xsink));
