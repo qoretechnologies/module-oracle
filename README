@@ -1,6 +1,6 @@
 oracle module for Qore
 
-Requires qore 0.8.12.10+ and oracle 9i+ headers and libraries to build in order to
+Requires qore 3.0+ and oracle 9i+ headers and libraries to build in order to
 support the maximum feature set (oracle instant client is also supporteed - see
 BUILD AND INSTALL below)
 

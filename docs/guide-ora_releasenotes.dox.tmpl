@@ -53,6 +53,7 @@
     - the temporary LOBs of bind values are freed only in the session that created them, also when a call that is
       not a prepared statement ended with a lost connection or \c ORA-12609 and the connection was made again (see
       @ref ora_lost_connection_handling)
+    - %Qore 3.0 is the required version
 
     @section oracle3_4_3 oracle Driver Version 3.4.3
     - if the connection is lost in a call that can commit, the exceptions have the key \c commit_outcome_unknown in
