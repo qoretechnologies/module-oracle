@@ -335,19 +335,28 @@ background sub () {
     }
 }();
 
-{
-    File rf();
-    rf.open2(ENV.W_FIFO, O_RDONLY);
-    rf.readLine();
+# opening a FIFO with O_RDWR does not wait for the shim
+File rf();
+rf.open2(ENV.W_FIFO, O_RDWR);
+# this object must stay open until the shim has read from the FIFO
+File af();
+af.open2(ENV.W_ACK_FIFO, O_RDWR);
+if (!rf.isDataAvailable(int(ENV.W_LIMIT ?? 25000))) {
+    # the background thread can be blocked: exit() does not wait for it
+    printf(\"NOT-REACHED:%s (%y)\\n\", ENV.W_MODE, q.size() ? q.get() : 'still running');
+    exit(3);
 }
+rf.readLine();
 sm.requestInterrupt();
-{
-    File af();
-    af.open2(ENV.W_ACK_FIFO, O_WRONLY);
-    af.write(\"ok\\n\");
-}
+af.write(\"ok\\n\");
 
-string res = q.get(25s);
+string res;
+try {
+    res = q.get(25s);
+} catch (hash<ExceptionInfo> ex) {
+    printf(\"NO-RESULT:%s (%s: %s)\\n\", ENV.W_MODE, ex.err, ex.desc);
+    exit(4);
+}
 unlink(ENV.W_ARM);
 sm.clearInterrupt();
 if (res =~ /^ROLLBACK-FAIL:/ || res !~ /PROGRAM-INTERRUPTED|ORA-01013/) {
@@ -384,6 +393,19 @@ printf(\"PASS:%s\\n\", ENV.W_MODE);
             string out = backquote(cmd, \childRc);
             assertEq(0, childRc, sprintf("deterministic cancel mode=%s exited 0 (out=%y)", mode, out));
             assertRegex("PASS:" + mode, out, sprintf("deterministic cancel mode=%s passed (out=%y)", mode, out));
+        }
+
+        # the child ends by itself if the shim is never reached
+        {
+            string fifo = td.path + "/trig-none.fifo";
+            string ackFifo = td.path + "/ack-none.fifo";
+            assertEq(0, system(sprintf("mkfifo %y %y", fifo, ackFifo)), "created FIFOs for mode=none");
+            int childRc;
+            string out = backquote(sprintf("LD_PRELOAD=%y W_MODE=none W_LIMIT=2000 W_FIFO=%y W_ACK_FIFO=%y W_ARM=%y "
+                "%y --enable-debug %y 2>&1", shimSo, fifo, ackFifo, td.path + "/arm-none", QORE_ARGV[0], childScript),
+                \childRc);
+            assertRegex("NOT-REACHED:none", out, "a shim that is not reached is reported");
+            assertNeq(0, childRc, "and the child fails");
         }
     }
 
@@ -598,19 +620,28 @@ background sub () {
     }
 }();
 
-{
-    File rf();
-    rf.open2(ENV.W_FIFO, O_RDONLY);
-    rf.readLine();
+# opening a FIFO with O_RDWR does not wait for the shim
+File rf();
+rf.open2(ENV.W_FIFO, O_RDWR);
+# this object must stay open until the shim has read from the FIFO
+File af();
+af.open2(ENV.W_ACK_FIFO, O_RDWR);
+if (!rf.isDataAvailable(int(ENV.W_LIMIT ?? 25000))) {
+    # the background thread can be blocked: exit() does not wait for it
+    printf(\"NOT-REACHED:%s (%y)\\n\", ENV.W_MODE, q.size() ? q.get() : 'still running');
+    exit(3);
 }
+rf.readLine();
 sm.requestInterrupt();
-{
-    File af();
-    af.open2(ENV.W_ACK_FIFO, O_WRONLY);
-    af.write(\"ok\\n\");
-}
+af.write(\"ok\\n\");
 
-string res = q.get(25s);
+string res;
+try {
+    res = q.get(25s);
+} catch (hash<ExceptionInfo> ex) {
+    printf(\"NO-RESULT:%s (%s: %s)\\n\", ENV.W_MODE, ex.err, ex.desc);
+    exit(4);
+}
 unlink(ENV.W_ARM);
 
 if (res != 'OK') {
